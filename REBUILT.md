@@ -1,5 +1,6 @@
-# Hardened reconstructed Minecraft 1.20.1 candidate
+# Rebuilt candidate P1: offline Bot-owned claim transfer
 
-Local four-module milestone: `fc463d7e90d1b26ea21540c8bac358b18b8c7a09`.
-Corresponding module JAR SHA-256: `1e6746a4f789cb3115a1670edbfb7eb6e6fa5c24d8474edf25da9a679046ef5e`.
-Rebuilt, not the lost original .46 / LandMod .3. This source-only review branch is not a release. No production or E-drive save was touched. Independent clean Java compilation and targeted tests were run for the assembled local four-module repository; game runtime acceptance is deferred.
+Local four-module milestone: `72dbcf15d642b10dcfc485c0c9f601338066d309`.
+Module rebuilt.p1 JAR SHA-256: `ffef8ba18c7e091ea446bef4eccc573de0a09b7cb3e39996c5eb8f6a0cbed423`.
+
+Reviewed reconstruction and local build, not a release. The live fake check is retained; offline conquest still requires independent signed Bot/war checks and either proven absence of both player files or positive proof of actual formal fake persistence. Uncertain/human data fails closed. Changes to the source released in other companion repositories remain there. E-drive runtime acceptance is separate. No production server has been changed.
