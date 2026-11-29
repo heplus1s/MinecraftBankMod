@@ -1334,14 +1334,12 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
             tell(player, BankPhrases.failure(BankPhrases.Kind.WITHDRAW, "insufficient_funds", note.id(), null));
             return;
         }
-        PaperTake take = books.issueCentralPaper(player.getUuid(), amount);
-        if (!take.result().success()) {
-            tell(player, BankPhrases.failure(BankPhrases.Kind.WITHDRAW, take.result().code(), note.id(), null));
+        var cash=dev.jdguo.bank.instruments.CashWithdrawal.withdraw(player,note.id(),amount);
+        if(!cash.success()) {
+            tell(player,BankPhrases.failure(BankPhrases.Kind.WITHDRAW,cash.code(),note.id(),null));
             return;
         }
-        NotePaper.give(player, new PresentedNote(note.id(), null, take.face()), note.name(), take.sheets());
-        BankRuntime.save();
-        tell(player, BankPhrases.withdraw(books, player.getUuid(), note.id(), take.result().amount()));
+        tell(player,BankPhrases.withdraw(BankRuntime.books(),player.getUuid(),note.id(),cash.amount()));
     }
 
     private void withdrawPersonalPaper(ServerPlayerEntity player, BankBooks books, String[] parts) {

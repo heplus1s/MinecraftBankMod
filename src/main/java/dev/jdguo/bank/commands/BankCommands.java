@@ -149,6 +149,7 @@ public final class BankCommands {
                                                 StringArgumentType.getString(ctx, "currency"),
                                                 StringArgumentType.getString(ctx, "amount"))))))
                         .then(literal("deposit").executes(ctx -> depositHeld(ctx.getSource())))
+                        .then(literal("change").executes(ctx -> changeHeld(ctx.getSource())))
                         .then(literal("note")
                                 .then(literal("autosale")
                                         .then(literal("on").executes(ctx -> autoSale(ctx.getSource(), true)))
@@ -609,13 +610,11 @@ public final class BankCommands {
             if (central == null || !central.id().equals(def.id())) {
                 return fail(source, BankPhrases.failure(BankPhrases.Kind.WITHDRAW, "not_commodity", currency, null));
             }
-            PaperTake take = books().issueCentralPaper(player.getUuid(), amount);
-            if (!take.result().success()) {
-                return fail(source, BankPhrases.failure(BankPhrases.Kind.WITHDRAW, take.result().code(), currency, null));
+            var cash=dev.jdguo.bank.instruments.CashWithdrawal.withdraw(player,currency,amount);
+            if(!cash.success()) {
+                return fail(source,BankPhrases.failure(BankPhrases.Kind.WITHDRAW,cash.code(),currency,null));
             }
-            NotePaper.give(player, new PresentedNote(def.id(), null, take.face()), def.name(), take.sheets());
-            BankRuntime.save();
-            return ok(source, BankPhrases.withdraw(books(), player.getUuid(), def.id(), take.result().amount()));
+            return ok(source,BankPhrases.withdraw(books(),player.getUuid(),currency,cash.amount()));
         }
         TxResult result = books().withdraw(player.getUuid(), currency, amount, false);
         if (!result.success()) {
@@ -631,6 +630,16 @@ public final class BankCommands {
         }
         BankRuntime.save();
         return ok(source, BankPhrases.withdraw(books(), player.getUuid(), currency, result.amount(), result.copperPaid()));
+    }
+
+    private static int changeHeld(ServerCommandSource source) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        var result=dev.jdguo.bank.instruments.CashChange.exchange(source.getPlayerOrThrow());
+        if(result.success()) {
+            source.sendFeedback(()->net.minecraft.text.Text.literal(result.message()),false);
+            return 1;
+        }
+        source.sendError(net.minecraft.text.Text.literal(result.message()));
+        return 0;
     }
 
     private static int depositHeld(ServerCommandSource source) throws com.mojang.brigadier.exceptions.CommandSyntaxException {

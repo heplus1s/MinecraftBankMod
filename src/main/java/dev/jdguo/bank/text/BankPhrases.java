@@ -144,6 +144,8 @@ public final class BankPhrases {
             case "note_spent" -> line(Tone.RED, "这些央行券已经入过账，或是复制件，不能再存。", "These bank notes were already deposited, or they are copies.");
             case "note_tampered" -> line(Tone.RED, "这张纸和账对不上。", "This paper doesn't match the books.");
             case "too_many_items" -> line(Tone.RED, "一次取太多了。大额请开汇票。", "That's too many items at once. Issue a bill for a large amount.");
+            case "cash_inventory_full" -> line(Tone.RED, "背包装不下整笔纸币，未扣款。请腾出空间、减少金额或开汇票。", "Not enough inventory space for the entire cash withdrawal; nothing was debited.");
+            case "cash_delivery_pending" -> line(Tone.RED, "有待核对的取现，尚未重复扣款。请按原金额重试领取或联系管理员。", "A cash withdrawal is pending. Retry the original amount or ask an administrator to reconcile it.");
             case "frozen" -> line(Tone.RED, "已暂停央行券兑付。", "Bank-note redemption is suspended.");
             case "no_market" -> line(Tone.RED, "这种货币无法报价。", "That currency cannot be quoted.");
             case "no_quote" -> line(Tone.RED, "暂无牌价，这次兑换已全部拒绝。", "There is no quote, so nothing was exchanged.");

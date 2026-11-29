@@ -1,0 +1,14 @@
+{
+  "mappings": {
+    "dev/jdguo/bank/mixin/ServerPlayerLanguageMixin": {
+      "setClientSettings": "Lnet/minecraft/class_3222;method_14213(Lnet/minecraft/class_2803;)V"
+    }
+  },
+  "data": {
+    "named:intermediary": {
+      "dev/jdguo/bank/mixin/ServerPlayerLanguageMixin": {
+        "setClientSettings": "Lnet/minecraft/class_3222;method_14213(Lnet/minecraft/class_2803;)V"
+      }
+    }
+  }
+}

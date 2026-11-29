@@ -61,6 +61,7 @@ public final class BankBooks {
     private final JsonObject externalInstruments=new JsonObject();
     private final java.util.Set<String> externalBillSerials=new java.util.HashSet<>();
     private final Map<String, Supply> supplies = new LinkedHashMap<>();
+    private final Map<UUID, ModuleSavings> moduleSavings = new LinkedHashMap<>();
     private final Map<UUID, Map<String, BigDecimal>> accounts = new LinkedHashMap<>();
     /** Per-player reserves for a later personal mint. Not savings, and not the central vault. */
     private final Map<UUID, Map<String, BigInteger>> personalReserves = new LinkedHashMap<>();
@@ -595,6 +596,67 @@ public final class BankBooks {
         addPaper(NoteSeries.key(note.id(), null, slip.face()), slip.sheets());
         recordCash(player, "withdraw", note.id(), slip.value());
         return PaperTake.ok(slip.value(), slip.face(), slip.sheets(), "Withdrew bank-note paper");
+    }
+
+    /** Issues the exact total in standard central-note denominations and records one withdrawal. */
+    public TxResult issueCentralCash(UUID player, String currency, BigInteger amount) {
+        CurrencyDef note=primaryVirtual();
+        if(note==null || note.kind()!=CurrencyKind.VIRTUAL || !note.id().equals(currency))
+            return TxResult.fail("unknown_currency","No matching central note");
+        if(player==null || amount==null || amount.signum()<=0)
+            return TxResult.fail("bad_amount","Invalid amount");
+        if(balance(player,note.id()).compareTo(amount)<0)
+            return TxResult.fail("insufficient_funds","Not enough balance");
+        var slips=NoteSeries.planCentralCash(amount);
+        // Even an empty normal inventory cannot hold more than this many physical sheets.
+        var count=slips.stream().map(NoteSeries.PaperSlip::sheets).reduce(BigInteger.ZERO,BigInteger::add);
+        if(count.compareTo(BigInteger.valueOf(36*64))>0) return TxResult.fail("cash_inventory_full","Not enough inventory space");
+        debitBalance(player,note.id(),amount);
+        for(var slip:slips) addPaper(NoteSeries.key(note.id(),null,slip.face()),slip.sheets());
+        recordCash(player,"withdraw",note.id(),amount);
+        return TxResult.ok(amount,"Withdrew bank-note cash");
+    }
+
+    /** Apply a denomination exchange only after the exact original note is durably escrowed.
+     * Inventory adapters must persist the operation ID and deliver the matching pack exactly once. */
+    public TxResult exchangeEscrowedCentralNote(UUID player,PresentedNote original,UUID operation) {
+        var note=primaryVirtual();
+        if(player==null || original==null || operation==null || note==null || !original.central()
+                || !note.id().equals(original.currency()))
+            return TxResult.fail("bad_note","Change requires a central note");
+        var pack=NoteSeries.planCentralChange(original.face());
+        if(pack.isEmpty() || !pack.stream().map(NoteSeries.PaperSlip::value)
+                .reduce(BigInteger.ZERO,BigInteger::add).equals(original.face()))
+            return TxResult.fail("bad_amount","This note has no supported change pack");
+        String reference="cash-change:"+operation;
+        String fingerprint="cash-change-v1|"+player+"|"+note.id()+"|"+original.face();
+        return postMarketMovement(reference,fingerprint,original.face(),()->{
+            if(paperOutstanding(note.id(),null,original.face()).signum()<=0)
+                return TxResult.fail("note_spent","The original note is not outstanding");
+            addPaper(NoteSeries.key(original),BigInteger.ONE.negate());
+            for(var slip:pack) addPaper(NoteSeries.key(note.id(),null,slip.face()),slip.sheets());
+            return TxResult.ok(original.face(),"Exchanged denominations at face value");
+        });
+    }
+
+    public static final String LOCAL_CASH_DELIVERY="bank_savings_cash";
+    /** Lock one local withdrawal before the inventory is touched. */
+    public TxResult prepareCentralCash(UUID player,String currency,BigInteger amount,String ref) {
+        if(player==null || currency==null || amount==null || ref==null || !ref.matches("cash-[0-9a-f-]{36}"))
+            return TxResult.fail("bad_reference","Invalid cash delivery reference");
+        var existing=nextExternalInstrument(LOCAL_CASH_DELIVERY,player);
+        if(existing!=null || externalInstruments.has(ref)) return TxResult.fail("cash_delivery_pending","Existing cash delivery");
+        var result=issueCentralCash(player,currency,amount);
+        if(!result.success()) return result;
+        var row=new JsonObject();
+        row.addProperty("mode","denominated_cash");
+        row.addProperty("partner",LOCAL_CASH_DELIVERY);
+        row.addProperty("player",player.toString());
+        row.addProperty("currency",currency);
+        row.addProperty("amount",amount.toString());
+        row.addProperty("delivered",false);
+        externalInstruments.add(ref,row);
+        return result;
     }
 
     /** Moves a personal-note holding onto stackable paper. Circulation and the lock do not change. */
@@ -1802,6 +1864,362 @@ public final class BankBooks {
      * operating account, the land-grant account, paper, and the retained-fee slice stay put.
      * A failure changes nothing.
      */
+    /** Registration does not mint funds or move a savings balance. */
+    public TxResult openModuleSavings(ModuleSavings request) {
+        var id=request.id();
+        var existing=moduleSavings.get(id);
+        if(existing!=null)
+            return existing.equals(request)?TxResult.okInstrument(BigInteger.ZERO,"Module account already open",id)
+                    :TxResult.fail("account_conflict","Account identity collision");
+        if(id.equals(request.owner()) || accounts.containsKey(id) || moduleSavings.size()>=16384)
+            return TxResult.fail("account_conflict","Account unavailable");
+        moduleSavings.put(id,request);
+        return TxResult.okInstrument(BigInteger.ZERO,"Module savings opened",id);
+    }
+
+    public ModuleSavings moduleSavings(UUID id) { return moduleSavings.get(id); }
+
+    /** Explicit owner top-up. Neither workers nor delegates are valid funding principals. */
+    public TxResult fundModuleSavings(ModuleSavings scope, UUID payer, BigInteger amount, UUID operation) {
+        if(scope==null || payer==null || !scope.owner().equals(payer)
+                || !scope.equals(moduleSavings.get(scope.id()))) return TxResult.fail("denied","Module account owner required");
+        if(amount==null || amount.signum()<=0 || amount.bitLength()>60 || operation==null)
+            return TxResult.fail("bad_amount","Invalid module funding amount");
+        var notes=primaryVirtual();
+        if(notes==null) return TxResult.fail("unknown_currency","No central note");
+        String reference="module-fund:"+scope.id()+":"+operation;
+        String fingerprint="module-fund|"+payer+"|"+scope.id()+"|"+notes.id()+"|"+amount;
+        return postMarketMovement(reference,fingerprint,amount,
+                ()->transferSavings(payer,scope.id(),notes.id(),amount));
+    }
+
+    private static String moduleMandateKey(ModuleSavings account,UUID mandate) {
+        return "module-mandate:"+account.id()+":"+mandate;
+    }
+    private static String modulePaymentKey(ModulePayment.Request request) {
+        return "module-payment:"+request.account().id()+":"+request.operation();
+    }
+    private boolean payableModuleCurrency(String currency) {
+        var def=need(currency);
+        return def!=null && def.kind()==CurrencyKind.VIRTUAL;
+    }
+    public TxResult authorizeModulePayment(ModulePayment.Mandate mandate,UUID owner,long now) {
+        var account=mandate.account();
+        if(!account.owner().equals(owner) || !account.equals(moduleSavings(account.id()))
+                || lightUnitEstateSettled(mandate.payee()) || !payableModuleCurrency(mandate.currency()))
+            return TxResult.fail("denied","Invalid module account or currency");
+        String key=moduleMandateKey(account,mandate.id());
+        if(marketReceipts.containsKey(key+":revoked")) return TxResult.fail("revoked","Use a new ID");
+        String existing=marketReceipts.get(key);
+        if(existing!=null) return existing.equals(mandate.fingerprint())
+                ?TxResult.okInstrument(BigInteger.ZERO,"Mandate already exists",mandate.id())
+                :TxResult.fail("reference_conflict","Mandate terms changed");
+        if(now<0 || now>=mandate.expiresAt()) return TxResult.fail("expired","Mandate expired");
+        marketReceipts.put(key,mandate.fingerprint());
+        marketReceipts.put(key+":spent","0");
+        return TxResult.okInstrument(BigInteger.ZERO,"Mandate approved",mandate.id());
+    }
+
+    public TxResult revokeModulePayment(ModuleSavings account,UUID mandate,UUID owner) {
+        if(!account.owner().equals(owner) || !account.equals(moduleSavings(account.id())))
+            return TxResult.fail("denied","Invalid module account");
+        String key=moduleMandateKey(account,mandate);
+        if(!marketReceipts.containsKey(key)) return TxResult.fail("not_found","Mandate not found");
+        marketReceipts.put(key+":revoked","1");
+        return TxResult.ok(BigInteger.ZERO,"Mandate revoked");
+    }
+
+    /** Match every material term. A durable decline belongs to this operation, not to later payments. */
+    public ModulePayment.Outcome modulePaymentReceipt(ModulePayment.Request request) {
+        if(!request.account().equals(moduleSavings(request.account().id()))) return ModulePayment.Outcome.DENIED;
+        String found=marketReceipts.get(modulePaymentKey(request));
+        if(found==null) return ModulePayment.Outcome.NOT_FOUND;
+        if(found.equals(request.fingerprint()+"PAID")) return ModulePayment.Outcome.PAID;
+        if(found.equals(request.fingerprint()+"INSUFFICIENT")) return ModulePayment.Outcome.INSUFFICIENT;
+        return ModulePayment.Outcome.CONFLICT;
+    }
+
+    /** The caller must use copy-on-write persistence. Result success means an outcome was durably recorded,
+     * including INSUFFICIENT with no debit. Use modulePaymentReceipt for its exact outcome. */
+    public TxResult postModulePayment(ModulePayment.Request request,long now) {
+        var previous=modulePaymentReceipt(request);
+        if(previous==ModulePayment.Outcome.PAID || previous==ModulePayment.Outcome.INSUFFICIENT)
+            return TxResult.ok(BigInteger.ZERO,previous.name());
+        if(previous!=ModulePayment.Outcome.NOT_FOUND)
+            return TxResult.fail(previous==ModulePayment.Outcome.CONFLICT?"reference_conflict":"denied","Invalid payment reference");
+        var source=request.account();
+        String key=moduleMandateKey(source,request.mandate());
+        var after=modulePaymentSpend(request,now);
+        if(after==null) return TxResult.fail("denied","No active mandate for this payment");
+        var outcome=ModulePayment.Outcome.INSUFFICIENT;
+        if(balanceExact(source.id(),request.currency()).compareTo(request.amount())>=0) {
+            debitBalance(source.id(),request.currency(),request.amount());
+            creditBalance(request.payee(),request.currency(),request.amount());
+            marketReceipts.put(key+":spent",Money.stored(after));
+            outcome=ModulePayment.Outcome.PAID;
+        }
+        marketReceipts.put(modulePaymentKey(request),request.fingerprint()+outcome.name());
+        return TxResult.ok(BigInteger.ZERO,outcome.name());
+    }
+
+    /** Read-only check; deliberately not a balance check or a substitute for validating on post. */
+    public boolean canPostModulePayment(ModulePayment.Request request,long now) {
+        return modulePaymentReceipt(request)==ModulePayment.Outcome.NOT_FOUND && modulePaymentSpend(request,now)!=null;
+    }
+
+    private BigDecimal modulePaymentSpend(ModulePayment.Request request,long now) {
+        var key=moduleMandateKey(request.account(),request.mandate());
+        var encoded=marketReceipts.get(key);
+        if(encoded==null || marketReceipts.containsKey(key+":revoked") || !payableModuleCurrency(request.currency())) return null;
+        var terms=encoded.split("\\|",-1);
+        if(terms.length!=6 || !"module-mandate-v1".equals(terms[0]) || !request.payee().toString().equals(terms[1])
+                || !request.currency().equals(terms[2]) || now<0) return null;
+        var spentText=marketReceipts.get(key+":spent");
+        if(spentText==null) return null;
+        try {
+            if(now>=Long.parseLong(terms[5]) || request.amount().compareTo(new BigDecimal(terms[3]))>0) return null;
+            var spent=new BigDecimal(spentText);
+            var after=spent.add(request.amount());
+            return spent.signum()>=0 && after.compareTo(new BigDecimal(terms[4]))<=0?after:null;
+        } catch(NumberFormatException invalid) { return null; }
+    }
+
+    public ModulePayment.Outcome botRedemptionReceipt(UUID resident,UUID owner,UUID operation,String currency,BigDecimal amount) {
+        if(resident==null || owner==null || resident.equals(owner) || operation==null || currency==null
+                || amount==null || amount.signum()<=0 || amount.scale()<0 || amount.scale()>Money.SCALE || amount.precision()>24
+                || !payableModuleCurrency(currency)) return ModulePayment.Outcome.DENIED;
+        var stored=marketReceipts.get("bot-redemption:"+operation);
+        if(stored==null) return ModulePayment.Outcome.NOT_FOUND;
+        var fingerprint="bot-redemption-v1|"+resident+"|"+owner+"|"+currency+"|"+Money.stored(amount)+"|";
+        if(stored.equals(fingerprint+"PAID")) return ModulePayment.Outcome.PAID;
+        if(stored.equals(fingerprint+"INSUFFICIENT")) return ModulePayment.Outcome.INSUFFICIENT;
+        return ModulePayment.Outcome.CONFLICT;
+    }
+
+    /** Only called by the authenticated game-adapter after resident consent and a durable exact attempt. */
+    public TxResult postBotRedemption(UUID resident,UUID owner,UUID operation,String currency,BigDecimal amount) {
+        var prior=botRedemptionReceipt(resident,owner,operation,currency,amount);
+        if(prior==ModulePayment.Outcome.PAID || prior==ModulePayment.Outcome.INSUFFICIENT)
+            return TxResult.ok(BigInteger.ZERO,prior.name());
+        if(prior!=ModulePayment.Outcome.NOT_FOUND) return TxResult.fail("denied","Invalid or conflicting Bot redemption");
+        var fingerprint="bot-redemption-v1|"+resident+"|"+owner+"|"+currency+"|"+Money.stored(amount)+"|";
+        var state=ModulePayment.Outcome.INSUFFICIENT;
+        if(balanceExact(resident,currency).compareTo(amount)>=0) {
+            debitBalance(resident,currency,amount);
+            creditBalance(owner,currency,amount);
+            state=ModulePayment.Outcome.PAID;
+        }
+        marketReceipts.put("bot-redemption:"+operation,fingerprint+state.name());
+        return TxResult.ok(BigInteger.ZERO,state.name());
+    }
+
+    /** After a verified paid redemption, revoke only the former household mandate bound to this resident. */
+    public TxResult revokePaidBotRedemptionMandate(UUID resident,UUID owner,UUID contract,UUID operation,
+                                                 String currency,BigDecimal amount) {
+        if(contract==null || botRedemptionReceipt(resident,owner,operation,currency,amount)!=ModulePayment.Outcome.PAID)
+            return TxResult.fail("denied","No exact paid redemption");
+        var account=new ModuleSavings("societybots",owner,"household",owner);
+        String key=moduleMandateKey(account,contract);
+        String grant=marketReceipts.get(key);
+        if(grant==null) return TxResult.ok(BigInteger.ZERO,"No former payroll mandate");
+        if(!account.equals(moduleSavings(account.id())) || !grant.startsWith("module-mandate-v1|"+resident+"|"))
+            return TxResult.fail("denied","Mandate belongs to a different party");
+        return revokeModulePayment(account,contract,owner);
+    }
+
+    /** Clear both grants only after an exact recorded decline; never revoke another payee's grants. */
+    public TxResult revokeDeclinedBuyout(UUID owner, UUID resident, UUID payrollMandate, UUID oneTimeMandate,
+                                        UUID operation, String currency, BigDecimal amount) {
+        if (payrollMandate == null || payrollMandate.equals(oneTimeMandate))
+            return TxResult.fail("denied", "Invalid buyout mandates");
+        var account = new ModuleSavings("societybots", owner, "household", owner);
+        var request = new ModulePayment.Request(account, oneTimeMandate, operation, resident, currency, amount);
+        if (modulePaymentReceipt(request) != ModulePayment.Outcome.INSUFFICIENT)
+            return TxResult.fail("denied", "No exact declined buyout");
+        String payroll = moduleMandateKey(account, payrollMandate);
+        String oneTime = moduleMandateKey(account, oneTimeMandate);
+        String expectedPayee = "module-mandate-v1|" + resident + "|";
+        for (String key : List.of(payroll, oneTime)) {
+            String grant = marketReceipts.get(key);
+            if (grant != null && !grant.startsWith(expectedPayee))
+                return TxResult.fail("denied", "Buyout mandate payee mismatch");
+        }
+        for (String key : List.of(payroll, oneTime)) marketReceipts.put(key + ":revoked", "1");
+        return TxResult.ok(BigInteger.ZERO, "Declined buyout mandates revoked");
+    }
+
+    private static String lightEstateKey(UUID unit) {
+        return "light-death-escheat:" + unit;
+    }
+
+    public boolean lightUnitEstateSettled(UUID unit) {
+        return unit != null && marketReceipts.containsKey(lightEstateKey(unit));
+    }
+
+    /** Inside a BankRuntime transaction, move a worker's ledger holdings to central-owned savings once. */
+    public TxResult settleLightUnitEstate(UUID unit) {
+        if (unit == null || moduleSavings.containsKey(unit) || personalNote(unit) != null)
+            return TxResult.fail("denied", "Not a worker savings identity");
+
+        String operation = lightEstateKey(unit);
+        if (lightUnitEstateSettled(unit)) return TxResult.ok(BigInteger.ZERO, "Worker estate already settled");
+
+        var balances = new LinkedHashMap<>(accounts.getOrDefault(unit, Map.of()));
+        for (var entry : balances.entrySet()) {
+            CurrencyDef def = need(entry.getKey());
+            BigDecimal amount = entry.getValue();
+            if (def == null || amount.signum() < 0 || def.kind() == CurrencyKind.COMMODITY
+                    && supply(def.id()).depositVaultExact().compareTo(amount) < 0)
+                return TxResult.fail("unavailable", "Worker estate savings or vault not reconciled");
+        }
+
+        var posted = new JsonObject();
+        for (var entry : balances.entrySet()) {
+            String currency = entry.getKey();
+            BigDecimal amount = entry.getValue();
+            if (amount.signum() == 0) continue;
+            debitBalance(unit, currency, amount);
+            if (need(currency).kind() == CurrencyKind.COMMODITY) addSavings(currency, amount.negate());
+            treasury.put(currency, Money.of(treasuryExact(currency).add(amount)));
+            posted.addProperty(currency, Money.stored(amount));
+        }
+        for (PersonalNote note : personalNotes.values()) {
+            BigDecimal amount = personalHoldingExact(note.id(), unit);
+            if (amount.signum() <= 0) continue;
+            String currency = "personal:" + note.id();
+            setPersonalExact(note.id(), unit, Money.ZERO);
+            treasury.put(currency, Money.of(treasuryExact(currency).add(amount)));
+            posted.addProperty(currency, Money.stored(amount));
+        }
+
+        String payee = "module-mandate-v1|" + unit + "|";
+        var mandates = marketReceipts.entrySet().stream()
+                .filter(entry -> entry.getKey().startsWith("module-mandate:") && entry.getValue().startsWith(payee))
+                .map(Map.Entry::getKey).toList();
+        for (String mandate : mandates) marketReceipts.put(mandate + ":revoked", "1");
+        marketReceipts.remove(lightPersonalPlanKey(unit));
+
+        var receipt = new JsonObject();
+        receipt.addProperty("operation", operation);
+        receipt.addProperty("kind", "light-unit-estate");
+        receipt.addProperty("unit", unit.toString());
+        receipt.addProperty("destination", "centralTreasury");
+        receipt.addProperty("time", System.currentTimeMillis());
+        receipt.add("amounts", posted);
+        receipt.addProperty("mandatesClosed", mandates.size());
+        marketReceipts.put(operation, receipt.toString());
+        recomputeOfficialNoteQuote();
+        return TxResult.ok(BigInteger.ZERO, "Worker estate moved to central-owned savings");
+    }
+
+    private static final BigDecimal LIGHT_WAGE=new BigDecimal("1"), LIGHT_PRICE=new BigDecimal("10");
+    private static String lightSaleFingerprint(UUID unit,UUID seller,UUID old,UUID buyer,UUID next){
+        return "light-unit-sale-v1|"+unit+"|"+seller+"|"+old+"|"+buyer+"|"+next+"|note|";
+    }
+    public ModulePayment.Outcome lightUnitSaleReceipt(UUID unit,UUID seller,UUID old,UUID buyer,UUID next,UUID op){
+        return lightUnitSaleReceipt(unit,seller,old,buyer,next,op,false);
+    }
+    public ModulePayment.Outcome lightUnitSaleReceipt(UUID unit,UUID seller,UUID old,UUID buyer,UUID next,UUID op,boolean personal){
+        if(unit==null || seller==null || old==null || buyer==null || next==null || op==null || seller.equals(buyer)
+                || unit.equals(buyer) || old.equals(next)) return ModulePayment.Outcome.DENIED;
+        String actual=marketReceipts.get("light-unit-sale:"+op);
+        if(actual==null) return ModulePayment.Outcome.NOT_FOUND;
+        String expected=(personal?"personal-savings|":"")+lightSaleFingerprint(unit,seller,old,buyer,next);
+        for(var result:List.of(ModulePayment.Outcome.PAID,ModulePayment.Outcome.DENIED,ModulePayment.Outcome.INSUFFICIENT))
+            if(actual.equals(expected+"10|"+result.name()) || unit.equals(seller) && actual.equals(expected+"0|"+result.name())) return result;
+        return ModulePayment.Outcome.CONFLICT;
+    }
+    /** The authenticated wrapper must use the copy-on-write BankRuntime transaction. */
+    public TxResult postLightUnitSale(UUID unit,UUID seller,UUID old,UUID buyer,UUID next,UUID op,long tick,int mode){
+        return postLightUnitSale(unit,seller,old,buyer,next,op,tick,mode,false);
+    }
+
+    public TxResult postLightUnitSale(UUID unit,UUID seller,UUID old,UUID buyer,UUID next,UUID op,long tick,int mode,boolean personal){
+        if(lightUnitSaleReceipt(unit,seller,old,buyer,next,op,personal)!=ModulePayment.Outcome.NOT_FOUND)
+            return TxResult.fail("denied","Invalid light-unit sale");
+        boolean recruiting=unit.equals(seller);
+        if(mode<1 || mode>(personal?3:4) || mode==1 && recruiting || mode>=3 && !recruiting)
+            return TxResult.fail("denied","Invalid unit sale mode");
+        var newAccount=new ModuleSavings("societybots",buyer,"household",buyer);
+        String nextKey=moduleMandateKey(newAccount,next);
+        String priorKey=recruiting?null:moduleMandateKey(new ModuleSavings("societybots",seller,"household",seller),old);
+        String expectedPayee="module-mandate-v1|"+unit+"|note|";
+        String newMandate=marketReceipts.get(nextKey), oldMandate=priorKey==null?null:marketReceipts.get(priorKey);
+        String personalKey=lightPersonalPlanKey(unit), formerPersonal=marketReceipts.get(personalKey);
+        if((!personal && (newMandate==null || !newMandate.startsWith(expectedPayee)))
+                || (personal && newMandate!=null)
+                || oldMandate!=null && !oldMandate.startsWith(expectedPayee)
+                || formerPersonal!=null && (recruiting || !formerPersonal.equals(lightPersonalPlanFingerprint(seller,old))))
+            return TxResult.fail("denied","Mandate scope mismatch");
+        var result=ModulePayment.Outcome.DENIED;
+        if(mode!=2 && (personal?payableModuleCurrency("note")
+                :canPostModulePayment(new ModulePayment.Request(newAccount,next,op,unit,"note",LIGHT_WAGE),tick))) {
+            result=ModulePayment.Outcome.INSUFFICIENT;
+            if(mode==4 || balanceExact(buyer,"note").compareTo(LIGHT_PRICE)>=0){
+                if(mode!=4){debitBalance(buyer,"note",LIGHT_PRICE);creditBalance(seller,"note",LIGHT_PRICE);}
+                if(oldMandate!=null) marketReceipts.put(priorKey+":revoked","1");
+                if(personal) marketReceipts.put(personalKey,lightPersonalPlanFingerprint(buyer,next));
+                else if(formerPersonal!=null) marketReceipts.remove(personalKey);
+                result=ModulePayment.Outcome.PAID;
+            }
+        }
+        if(!personal && result!=ModulePayment.Outcome.PAID) marketReceipts.put(nextKey+":revoked","1");
+        marketReceipts.put("light-unit-sale:"+op,(personal?"personal-savings|":"")
+                +lightSaleFingerprint(unit,seller,old,buyer,next)+(mode==4?"0|":"10|")+result.name());
+        return TxResult.ok(BigInteger.ZERO,result.name());
+    }
+
+    public TxResult revokeLightUnitDismissal(UUID unit,UUID owner,UUID contract){
+        if(unit==null || owner==null || contract==null || unit.equals(owner)) return TxResult.fail("denied","Invalid dismissed unit");
+        var account=new ModuleSavings("societybots",owner,"household",owner);
+        String key=moduleMandateKey(account,contract), mandate=marketReceipts.get(key);
+        String personalKey=lightPersonalPlanKey(unit), personal=marketReceipts.get(personalKey);
+        if(personal!=null && !personal.equals(lightPersonalPlanFingerprint(owner,contract)))
+            return TxResult.fail("denied","Personal funding scope mismatch");
+        if(mandate!=null){
+            if(!mandate.startsWith("module-mandate-v1|"+unit+"|note|") || !account.equals(moduleSavings(account.id())))
+                return TxResult.fail("denied","Mandate scope mismatch");
+            var revoked=revokeModulePayment(account,contract,owner);
+            if(!revoked.success()) return revoked;
+        }
+        if(personal!=null) marketReceipts.remove(personalKey);
+        return TxResult.ok(BigInteger.ZERO,"Light-unit funding revoked");
+    }
+
+    private static String lightPersonalPlanKey(UUID unit){ return "light-unit-personal-plan:"+unit; }
+    private static String lightPersonalPlanFingerprint(UUID owner,UUID contract){ return owner+"|"+contract; }
+    private static String lightPersonalWageFingerprint(UUID owner,UUID unit,UUID contract){
+        return "light-unit-personal-wage-v1|"+owner+"|"+unit+"|"+contract+"|note|1|";
+    }
+
+    /** A personal contract is a single exact payee, never a general debit authorization. */
+    public ModulePayment.Outcome lightUnitPersonalWageReceipt(UUID owner,UUID unit,UUID contract,UUID operation) {
+        if(owner==null || unit==null || contract==null || operation==null || owner.equals(unit))
+            return ModulePayment.Outcome.DENIED;
+        String stored=marketReceipts.get("light-unit-personal-wage:"+operation);
+        if(stored==null) return ModulePayment.Outcome.NOT_FOUND;
+        String expected=lightPersonalWageFingerprint(owner,unit,contract);
+        if(stored.equals(expected+"PAID")) return ModulePayment.Outcome.PAID;
+        if(stored.equals(expected+"INSUFFICIENT")) return ModulePayment.Outcome.INSUFFICIENT;
+        return ModulePayment.Outcome.CONFLICT;
+    }
+
+    public TxResult postLightUnitPersonalWage(UUID owner,UUID unit,UUID contract,UUID operation) {
+        var previous=lightUnitPersonalWageReceipt(owner,unit,contract,operation);
+        if(previous!=ModulePayment.Outcome.NOT_FOUND)
+            return TxResult.fail("denied",previous.name());
+        if(!payableModuleCurrency("note") || !lightPersonalPlanFingerprint(owner,contract).equals(marketReceipts.get(lightPersonalPlanKey(unit))))
+            return TxResult.fail("denied","No active personal funding plan");
+        var outcome=ModulePayment.Outcome.INSUFFICIENT;
+        if(balanceExact(owner,"note").compareTo(LIGHT_WAGE)>=0) {
+            debitBalance(owner,"note",LIGHT_WAGE);
+            creditBalance(unit,"note",LIGHT_WAGE);
+            outcome=ModulePayment.Outcome.PAID;
+        }
+        marketReceipts.put("light-unit-personal-wage:"+operation,lightPersonalWageFingerprint(owner,unit,contract)+outcome.name());
+        return TxResult.ok(BigInteger.ZERO,outcome.name());
+    }
+
     public TxResult transferSavings(UUID from, UUID to, String currency, BigInteger amount) {
         TxResult rejected = rejectSavings(from, currency, amount);
         if (rejected != null) {
@@ -2011,6 +2429,67 @@ public final class BankBooks {
         return TxResult.ok(Money.units(q.debit()),"外部消费已结算");
     }
 
+    private static final String LIGHT_UNIT_ARCADE = "arcadehall_light_units";
+    private static final String LIGHT_UNIT_ROUND_PREFIX = "_light_unit_arcade_round_v1|";
+
+    public static boolean validLightUnitArcadeRound(UUID unit, UUID marker, long stake, long payout, UUID op) {
+        return unit != null && marker != null && op != null && stake > 0 && stake <= 10_000
+                && (payout == 0 || payout == stake * 2);
+    }
+
+    /** Exact terminal receipt for the NPC round, in a namespace unreachable by external clearing refs. */
+    public String lightUnitArcadeReceipt(UUID unit, UUID marker, long stake, long payout, UUID op) {
+        if (!validLightUnitArcadeRound(unit, marker, stake, payout, op)) return "DENIED";
+        String prior = marketReceipts.get(LIGHT_UNIT_ROUND_PREFIX + op);
+        if (prior == null) return "NOT_FOUND";
+        return prior.equals(lightUnitArcadeSignature(unit, marker, stake, payout)) ? "PAID" : "CONFLICT";
+    }
+
+    private static String lightUnitArcadeSignature(UUID unit, UUID marker, long stake, long payout) {
+        return unit + "|" + marker + "|" + stake + "|" + payout;
+    }
+
+    public Long lightUnitArcadeAvailable(UUID unit) {
+        if (unit == null) return null;
+        return lightUnitArcadeMinor(balanceExact(unit, centralNoteId()));
+    }
+
+    public Long lightUnitArcadeVenueAvailable() {
+        return lightUnitArcadeMinor(outsideTotal(LIGHT_UNIT_ARCADE, centralNoteId()));
+    }
+
+    private static long lightUnitArcadeMinor(BigDecimal value) {
+        return value.movePointRight(Money.SCALE).toBigIntegerExact()
+                .max(BigInteger.ZERO).min(BigInteger.valueOf(Long.MAX_VALUE)).longValueExact();
+    }
+
+    /** Inside one BankRuntime checkpoint, move only existing savings and existing venue custody. */
+    public TxResult postLightUnitArcadeRound(UUID unit, UUID marker, long stakeMinor, long payoutMinor, UUID op) {
+        String previous = lightUnitArcadeReceipt(unit, marker, stakeMinor, payoutMinor, op);
+        if (!"NOT_FOUND".equals(previous))
+            return TxResult.fail("PAID".equals(previous) ? "already_paid" : "invalid_arcade_round", previous);
+        String currency = centralNoteId();
+        BigDecimal stake = BigDecimal.valueOf(stakeMinor, Money.SCALE);
+        BigDecimal payout = BigDecimal.valueOf(payoutMinor, Money.SCALE);
+        BigDecimal savedMinimum = BigDecimal.valueOf(40_000, Money.SCALE);
+        if (balanceExact(unit, currency).compareTo(stake.add(savedMinimum)) < 0
+                || outsideTotal(LIGHT_UNIT_ARCADE, currency).compareTo(stake) < 0)
+            return TxResult.fail("insufficient_funds", "账户余额或游艺厅备付不足");
+        final ExternalQuote q;
+        try { q = planExternalPurchase(unit, currency, stake); }
+        catch (IllegalArgumentException invalid) { return TxResult.fail("invalid_arcade_round", invalid.getMessage()); }
+        if (!currency.equals(q.terminal()) || q.coin() != null || q.debit().compareTo(stake) != 0
+                || q.asset().compareTo(stake) != 0)
+            return TxResult.fail("invalid_arcade_round", "仅允许中央券储蓄原币结算");
+        debitBalance(unit, currency, stake);
+        addExternal(LIGHT_UNIT_ARCADE, currency, stake.subtract(payout));
+        if (payout.signum() > 0) creditBalance(unit, currency, payout);
+        String reference = LIGHT_UNIT_ROUND_PREFIX + op;
+        recordExternalSpending(unit, LIGHT_UNIT_ARCADE, currency, stake, reference);
+        marketReceipts.put(reference, lightUnitArcadeSignature(unit, marker, stakeMinor, payoutMinor));
+        return TxResult.ok(Money.units(stake), "轻型角色游艺厅结算已入账");
+    }
+
     public JsonObject quoteExternalBill(UUID buyer,PresentedCheck presented){
         var out=new JsonObject();
         var primary=primaryVirtual();
@@ -2106,7 +2585,7 @@ public final class BankBooks {
     }
     /** Turns the partner's circulating cash into an equally valued paper note or bearer bill. */
     public TxResult prepareExternalInstrument(String partner,UUID player,BigInteger amount,String mode,String ref){
-        if(player==null||amount==null||amount.signum()<=0||amount.compareTo(BigInteger.valueOf(100000))>0
+        if(LOCAL_CASH_DELIVERY.equals(partner)||player==null||amount==null||amount.signum()<=0||amount.compareTo(BigInteger.valueOf(100000))>0
             ||!validExternalReference(partner,ref)||!("cash".equals(mode)||"bill".equals(mode)))
             return TxResult.fail("invalid","无效柜台票据");
         String sig="outside-instrument-v1|"+partner+"|"+player+"|"+amount+"|"+mode;
@@ -2122,7 +2601,7 @@ public final class BankBooks {
     }
     /** Caller must be the authenticated owner's explicitly confirmed server-side operation. */
     public TxResult prepareExternalSavingsBill(String partner,UUID owner,UUID payee,BigInteger amount,String ref){
-        if(owner==null||payee==null||amount==null||amount.signum()<=0||amount.compareTo(BigInteger.valueOf(100000))>0
+        if(LOCAL_CASH_DELIVERY.equals(partner)||owner==null||payee==null||amount==null||amount.signum()<=0||amount.compareTo(BigInteger.valueOf(100000))>0
                 ||!validExternalReference(partner,ref))
             return TxResult.fail("invalid","无效储蓄汇票");
         String sig="outside-savings-bill-v1|"+partner+"|"+owner+"|"+payee+"|"+amount;
@@ -5832,6 +6311,18 @@ public final class BankBooks {
     public String toJson() {
         recomputeOfficialNoteQuote();
         JsonObject root = new JsonObject();
+        if(!moduleSavings.isEmpty()) {
+            JsonObject saved=new JsonObject();
+            moduleSavings.forEach((id,account)->{
+                JsonObject fields=new JsonObject();
+                fields.addProperty("addon",account.addon());
+                fields.addProperty("owner",account.owner().toString());
+                fields.addProperty("purpose",account.purpose());
+                fields.addProperty("key",account.localKey().toString());
+                saved.add(id.toString(),fields);
+            });
+            root.add("moduleSavings",saved);
+        }
         root.addProperty("currencyNameVersion", 1);
         root.addProperty("centralIssuanceTreasuryVersion", 1);
         root.addProperty("version", SNAPSHOT_VERSION);
@@ -6147,6 +6638,19 @@ public final class BankBooks {
             defs.put("note", legacyNote.withName("央行券"));
         }
         BankBooks books = new BankBooks(defs);
+        if(root.has("moduleSavings")) {
+            var saved=root.getAsJsonObject("moduleSavings");
+            if(saved.size()>16384) throw new IllegalStateException("Too many module savings accounts");
+            for(var item:saved.entrySet()) {
+                var id=UUID.fromString(item.getKey());
+                var a=item.getValue().getAsJsonObject();
+                var account=new ModuleSavings(a.get("addon").getAsString(),UUID.fromString(a.get("owner").getAsString()),
+                        a.get("purpose").getAsString(),UUID.fromString(a.get("key").getAsString()));
+                if(!id.equals(account.id()) || id.equals(account.owner()))
+                    throw new IllegalStateException("Module savings registration mismatch");
+                books.moduleSavings.put(id,account);
+            }
+        }
         if (root.has("welcomeGift")) {
             JsonObject saved = root.getAsJsonObject("welcomeGift");
             books.welcomeEnabled = saved.get("enabled").getAsBoolean();
@@ -6716,7 +7220,8 @@ public final class BankBooks {
     }
 
     private BigDecimal holdingTotalExact(UUID noteId) {
-        BigDecimal sum = shopPersonal.getOrDefault(noteId, Money.ZERO).add(personalRecovered(noteId));
+        BigDecimal sum = shopPersonal.getOrDefault(noteId, Money.ZERO).add(personalRecovered(noteId))
+                .add(treasuryExact("personal:" + noteId));
         for (JsonObject receipt : clearingReceipts.values()) {
             if (deliveryPending(receipt) && receipt.has("kind") && "issuer-offer-payout".equals(receipt.get("kind").getAsString())
                     && noteId.toString().equals(receipt.get("noteId").getAsString())) sum = sum.add(Money.parse(receipt.get("privateAmount").getAsString()));

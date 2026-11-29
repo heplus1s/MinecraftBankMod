@@ -305,15 +305,12 @@ public final class BankUiService {
             return;
         }
         if ("note".equals(parts[1])) {
-            PaperTake take = books.issueCentralPaper(player.getUuid(), amount);
-            if (!take.result().success()) {
-                tell(player, BankPhrases.failure(BankPhrases.Kind.WITHDRAW, take.result().code(), "note", null));
+            var cash=dev.jdguo.bank.instruments.CashWithdrawal.withdraw(player,"note",amount);
+            if(!cash.success()) {
+                tell(player,BankPhrases.failure(BankPhrases.Kind.WITHDRAW,cash.code(),"note",null));
                 return;
             }
-            var def = books.currency("note");
-            NotePaper.give(player, new PresentedNote("note", null, take.face()), def.name(), take.sheets());
-            BankRuntime.save();
-            tell(player, BankPhrases.withdraw(books, player.getUuid(), "note", take.result().amount()));
+            tell(player,BankPhrases.withdraw(BankRuntime.books(),player.getUuid(),"note",cash.amount()));
             return;
         }
         TxResult result = books.withdraw(player.getUuid(), parts[1], amount, all);
