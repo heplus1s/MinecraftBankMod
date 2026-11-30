@@ -3,6 +3,7 @@ package dev.jdguo.bank.ui;
 import com.google.gson.JsonObject;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.tooltip.Tooltip;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.text.Text;
@@ -29,6 +30,7 @@ public final class BankAdminScreen extends Screen {
     private String reserveCurrency = "diamond";
     private int inputY = 86;
     private String inputLabel;
+    private String receipt = "";
 
     public BankAdminScreen(JsonObject data) {
         super(Text.literal(BankChrome.MANAGEMENT));
@@ -37,6 +39,8 @@ public final class BankAdminScreen extends Screen {
     void show(JsonObject next) {
         remember();
         data = next == null ? new JsonObject() : next;
+        String result = BankSnapshot.text(data, "uiReceipt");
+        if (result != null) receipt = result;
         clearAndInit();
     }
     private String centralName() {
@@ -47,12 +51,15 @@ public final class BankAdminScreen extends Screen {
     private int left() { return Math.max(10, (width - bodyWidth()) / 2); }
     private int bodyWidth() { return Math.min(page == 0 || page == 11 ? 720 : 420, width - 20); }
     private void button(String label, int x, int y, int w, Runnable action) {
-        ButtonWidget button = addDrawableChild(ButtonWidget.builder(Text.literal(textRenderer.trimToWidth(label, Math.max(1, w - 8))), b -> action.run()).dimensions(x, y, w, 20).build());
+        String shown = BankDashboard.shorten(label, w - 8, textRenderer::getWidth);
+        var builder = ButtonWidget.builder(Text.literal(shown), b -> action.run()).dimensions(x, y, w, 20);
+        if (!shown.equals(label)) builder.tooltip(Tooltip.of(Text.literal(label)));
+        ButtonWidget button = addDrawableChild(builder.build());
         if (label.startsWith("确认")) confirmation = button;
     }
     private void switchPage(int next) {
         int previous = page;
-        remember(); page = next; scroll = 0; pending = null; recallFunding = false;
+        remember(); page = next; scroll = 0; pending = null; recallFunding = false; receipt = "";
         data.remove("fundingPreview");
         data.remove("centralAdjustmentPreview");
         BankUiClient.send("admin-policy-cancel");
@@ -202,12 +209,25 @@ public final class BankAdminScreen extends Screen {
         button(recallFunding ? "预览拨回" : "预览拨款", x + w - 112, inputY, 112, () -> {
             remember();
             var quantity = BankRates.parse(typed);
-            if (quantity == null || quantity.signum() <= 0) return;
+            if (quantity == null || quantity.signum() <= 0) { receipt = "请输入有效的正数金额。"; return; }
+            receipt = "";
             if (confirmation != null) confirmation.active = false;
             BankUiClient.send("admin-funding-preview " + account + " " + typed + (supportsRecall ? (recallFunding ? " recall" : " fund") : ""));
         });
-        textTop = inputY + 32;
         JsonObject funds = data.has(account + "SystemFunds") ? data.getAsJsonObject(account + "SystemFunds") : new JsonObject();
+        String maximum = recallFunding ? BankSnapshot.text(funds, "recallAvailable") : centralField("treasury");
+        List<String> quick = List.of("+1", "+10", "+100", "全部");
+        int quickWidth = (w - 12) / 4;
+        for (int i = 0; i < quick.size(); i++) {
+            String label = quick.get(i);
+            button(label, x + i * (quickWidth + 4), inputY + 22, quickWidth, () -> {
+                if ("全部".equals(label)) {
+                    if (BankDashboard.number(maximum) == null) { receipt = "暂无可用额度。"; return; }
+                    field.setText(maximum);
+                } else field.setText(BankDashboard.add(field.getText(), label.substring(1)));
+            });
+        }
+        textTop = inputY + 47;
         JsonObject preview = data.has("fundingPreview") ? data.getAsJsonObject("fundingPreview") : null;
         boolean matches = preview != null && account.equals(BankSnapshot.text(preview, "account"))
                 && recallFunding == "recall".equals(BankSnapshot.text(preview, "direction"));
@@ -440,8 +460,15 @@ public final class BankAdminScreen extends Screen {
             y += 4;
         }
         context.disableScissor();
-        if (contentHeight > height - 46 - textTop) context.drawText(textRenderer, "滚轮查看详情", x, height - 42, 0xFFAAAAAA, false);
+        if (!receipt.isBlank()) {
+            context.fill(x, height - 45, x + w, height - 32, 0xFF233341);
+            context.drawText(textRenderer, BankDashboard.shorten(receipt, w - 8, textRenderer::getWidth), x + 4, height - 43, 0xFFFFD58E, false);
+        } else if (contentHeight > height - 46 - textTop) {
+            context.drawText(textRenderer, "滚轮查看详情", x, height - 42, 0xFFAAAAAA, false);
+        }
         super.render(context, mx, my, delta);
+        if (!receipt.isBlank() && mx >= x && mx < x + w && my >= height - 45 && my < height - 32)
+            context.drawTooltip(textRenderer, Text.literal(receipt), mx, my);
     }
     private void requestActivity(int index) {
         scroll = 0;

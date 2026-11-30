@@ -35,7 +35,7 @@ public final class BankUiClient implements ClientModInitializer {
             client.execute(() -> {
                 if (client.getNetworkHandler() != handler || client.player == null) return;
                 chunks.clear();
-                if (client.currentScreen instanceof WelcomeGiftScreen || client.currentScreen instanceof BankAdminScreen || client.currentScreen instanceof BankPlayerListScreen || client.currentScreen instanceof BankTerminalScreen)
+                if (client.currentScreen instanceof WelcomeGiftScreen || client.currentScreen instanceof BankAdminScreen || client.currentScreen instanceof BankPlayerListScreen || client.currentScreen instanceof BankTerminalScreen || client.currentScreen instanceof BankConfirmScreen)
                     client.setScreen(null);
                 client.player.sendMessage(Text.literal(reason), false);
             });
@@ -124,6 +124,10 @@ public final class BankUiClient implements ClientModInitializer {
                 return;
             }
             client.setScreen(new BankAdminScreen(data));
+            return;
+        }
+        if (client.currentScreen instanceof BankConfirmScreen confirmation) {
+            confirmation.show(data);
             return;
         }
         if (client.currentScreen instanceof BankTerminalScreen screen) {

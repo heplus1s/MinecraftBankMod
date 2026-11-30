@@ -902,21 +902,29 @@ public final class BankCommands {
         ServerPlayerEntity sender = source.getPlayerOrThrow();
         ServerPlayerEntity recipient = source.getServer().getPlayerManager().getPlayer(playerName);
         if (recipient == null) {
-            return fail(source, BankPhrases.noteRejected("transfer_player"));
+            return transferReceipt(sender, "收款玩家不在线。", fail(source, BankPhrases.noteRejected("transfer_player")));
         }
         BigInteger amount;
         try {
             amount = Amounts.parse(raw);
         } catch (RuntimeException error) {
-            return fail(source, BankPhrases.amountProblem(error.getMessage()));
+            return transferReceipt(sender, "请输入有效的转账金额。", fail(source, BankPhrases.amountProblem(error.getMessage())));
         }
         TxResult result = books().transferPersonal(sender.getUuid(), recipient.getUuid(), name, amount);
         if (!result.success()) {
-            return fail(source, BankPhrases.noteRejected(result.code()));
+            return transferReceipt(sender, "转账未完成，请检查余额或币种状态。",
+                    fail(source, BankPhrases.noteRejected(result.code())));
         }
         BankRuntime.save();
         recipient.sendMessage(Text.literal(sender.getName().getString() + " 转给你「" + name + "」×" + amount + "。"), false);
-        return ok(source, BankPhrases.personalMarketDone(result.message()));
+        return transferReceipt(sender, "已向 " + playerName + " 转出 " + amount + " " + name + "。",
+                ok(source, BankPhrases.personalMarketDone(result.message())));
+    }
+
+    private static int transferReceipt(ServerPlayerEntity player, String text, int result) {
+        dev.jdguo.bank.net.BankUiNetwork.recordReceipt(player, text);
+        dev.jdguo.bank.net.BankUiNetwork.sync(player);
+        return result;
     }
 
     private static int tradeNote(ServerCommandSource source, boolean buy, String name, String raw) throws com.mojang.brigadier.exceptions.CommandSyntaxException {

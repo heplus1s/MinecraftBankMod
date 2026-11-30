@@ -104,6 +104,10 @@ public final class BankUiNetwork {
                 MarketSettlement.externalPersonalMarket());
         com.google.gson.JsonObject payload = com.google.gson.JsonParser.parseString(json).getAsJsonObject();
         payload.addProperty("exchangeMessage", session.exchangeMessage);
+        if (!session.receipt.isBlank()) {
+            payload.addProperty("uiReceipt", session.receipt);
+            session.receipt = "";
+        }
         if (session.exchangeQuote != null) {
             var q = session.exchangeQuote;
             payload.addProperty("exchangeToken", session.exchangeToken);
@@ -202,6 +206,14 @@ public final class BankUiNetwork {
         return active;
     }
 
+    /** Optional receipt in the existing snapshot for an already authorized UI session. */
+    public static void recordReceipt(ServerPlayerEntity player, String message) {
+        Session active = session(player);
+        if (active != null && message != null && !message.isBlank()) {
+            active.receipt = message.substring(0, Math.min(256, message.length()));
+        }
+    }
+
     static void forget(ServerPlayerEntity player) {
         sessions.remove(player.getUuid());
     }
@@ -229,6 +241,7 @@ public final class BankUiNetwork {
         dev.jdguo.bank.ledger.HardExchangeQuote exchangeQuote;
         String exchangeToken = "";
         String exchangeMessage = "";
+        String receipt = "";
         long exchangeExpires;
         long lastCheckpoint = -1;
         int snapshotTransfer;

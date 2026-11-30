@@ -968,6 +968,8 @@ public final class BankUiService {
     }
 
     private static void tell(ServerPlayerEntity player, dev.jdguo.bank.text.Spoken spoken) {
-        player.sendMessage(BankTalk.text(player, spoken), false);
+        var message = BankTalk.text(player, spoken);
+        BankUiNetwork.recordReceipt(player, message.getString());
+        player.sendMessage(message, false);
     }
 }

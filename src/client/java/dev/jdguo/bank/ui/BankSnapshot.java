@@ -38,6 +38,25 @@ public final class BankSnapshot {
     private BankSnapshot() {
     }
 
+    public static List<String> dashboardActivity(JsonObject data) {
+        List<String> rows = new ArrayList<>();
+        for (JsonObject item : array(data, "dashboardActivity")) {
+            String time = text(item, "time"), action = text(item, "action");
+            String amount = text(item, "amount"), currency = text(item, "currency");
+            if (action == null || amount == null || currency == null) continue;
+            String day = "";
+            if (time != null) {
+                try {
+                    day = java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm")
+                            .withZone(java.time.ZoneId.systemDefault()).format(java.time.Instant.ofEpochMilli(Long.parseLong(time))) + "  ";
+                } catch (RuntimeException ignored) { /* Legacy event without a valid date. */ }
+            }
+            rows.add(day + action + "  " + amount + " " + currency);
+            if (rows.size() == 6) break;
+        }
+        return List.copyOf(rows);
+    }
+
     public static boolean admin(JsonObject data) {
         return flag(data, "admin");
     }

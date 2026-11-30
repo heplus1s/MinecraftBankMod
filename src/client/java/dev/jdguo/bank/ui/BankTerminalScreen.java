@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.ChatScreen;
 import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.tooltip.Tooltip;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.text.Text;
@@ -17,7 +18,7 @@ import java.util.List;
  */
 public final class BankTerminalScreen extends Screen {
     private enum Page {
-        SAVINGS, DEPOSIT, WITHDRAW, EXCHANGE, ISSUE, REDEEM, MARKET, ISSUANCE, ISSUANCE_SWITCH, ISSUANCE_RESERVE, ISSUANCE_RENAME,
+        HOME, TRANSFER, SAVINGS, DEPOSIT, WITHDRAW, EXCHANGE, ISSUE, REDEEM, MARKET, ISSUANCE, ISSUANCE_SWITCH, ISSUANCE_RESERVE, ISSUANCE_RENAME,
         MANAGEMENT, MANAGEMENT_ADJUST, CONFIRM
     }
 
@@ -25,7 +26,8 @@ public final class BankTerminalScreen extends Screen {
     }
 
     private JsonObject data;
-    private Page page = Page.SAVINGS;
+    private Page page = Page.HOME;
+    private String transferRecipient = "";
     private String payId = "";
     private String receiveId = "";
     private String exchangeMetal = "diamond";
@@ -68,7 +70,7 @@ public final class BankTerminalScreen extends Screen {
     private final List<Placed> placed = new ArrayList<>();
 
     public BankTerminalScreen(JsonObject data) {
-        super(Text.literal(BankChrome.SAVINGS_TITLE));
+        super(Text.literal("银行柜台"));
         this.data = data == null ? new JsonObject() : data;
     }
 
@@ -79,7 +81,8 @@ public final class BankTerminalScreen extends Screen {
         }
         boolean confirm = BankSnapshot.confirm(next);
         this.data = next == null ? new JsonObject() : next;
-        String reported = BankSnapshot.text(this.data, "refusal");
+        String reported = BankSnapshot.text(this.data, "uiReceipt");
+        if (reported == null) reported = BankSnapshot.text(this.data, "refusal");
         if (reported != null && !reported.equals(notice)) {
             notice = reported;
             issuanceScroll = 0;
@@ -121,6 +124,8 @@ public final class BankTerminalScreen extends Screen {
         }
         addChrome();
         switch (page) {
+            case HOME -> initHome();
+            case TRANSFER -> initTransfer();
             case SAVINGS -> initSavingsList();
             case DEPOSIT -> initMoney(BankSnapshot.currencies(data), true, "确认存入");
             case WITHDRAW -> initMoney(BankSnapshot.currencies(data), true, "确认取出");
@@ -139,10 +144,119 @@ public final class BankTerminalScreen extends Screen {
 
     private void addChrome() {
         addTopButtons();
-        addRow(page == Page.SAVINGS && data.has("welcomeGift")
-                ? List.of("储蓄", "存入", "取出", "新人礼包") : BankChrome.ROW_ONE, BankLayout.row1Y(this.height));
-        addRow(BankChrome.ROW_TWO, BankLayout.row2Y(this.height));
+        if (page != Page.HOME) {
+            addDrawableChild(ButtonWidget.builder(Text.literal("柜台首页"), button -> open(Page.HOME))
+                    .dimensions(BankLayout.EDGE, BankLayout.EDGE, buttonWidth("柜台首页"), BankLayout.BUTTON_HEIGHT).build());
+        }
         addClose();
+    }
+
+    private void initHome() {
+        BankLayout.Box port = BankDashboard.viewport(width, height);
+        IssuancePane pane = new IssuancePane(port.x(), port.y(), port.width(), port.height(), this::toggleIssuanceDrawer, this::pickIssuanceDrawer);
+        issuancePane = pane;
+        int left = port.x() + 6, right = port.right() - 10, y = port.y() + 6;
+        int gap = 6;
+        int split = left + (right - left - gap) / 2;
+        boolean sideBySide = right - left >= 400;
+        int accountRight = sideBySide ? split : right;
+        int accountY = dashboardTitle(pane, "个人余额", left, accountRight, y);
+        var currencies = BankSnapshot.currencies(data);
+        for (String id : List.of("note", "diamond", "copper")) {
+            for (var row : currencies) if (id.equals(row.id()))
+                accountY = dashboardLine(pane, row.name() + "  " + safe(row.amount()), left, accountRight, accountY, 0xFFDCEDDE);
+        }
+        if (currencies.isEmpty()) accountY = dashboardLine(pane, "暂无余额数据", left, accountRight, accountY, 0xFFB5BBC3);
+        int linkedLeft = sideBySide ? split + gap : left;
+        int linkedY = dashboardTitle(pane, "家庭 / 机构账户", linkedLeft, right, sideBySide ? y : accountY + gap);
+        linkedY = dashboardLine(pane, "本柜台未获家庭账户资料", linkedLeft, right, linkedY, 0xFFB5BBC3);
+        linkedY = dashboardLine(pane, "机构专户由授权管理界面显示", linkedLeft, right, linkedY, 0xFFB5BBC3);
+        y = Math.max(accountY, linkedY) + gap;
+        y = dashboardTitle(pane, "常用业务", left, right, y);
+        y = paneButtons(pane, left, right, y + 2, List.of("存入", "取出", "转给玩家", "个人储蓄", "实物兑换", "开立汇票",
+                "兑付汇票", "个人币交易"), List.of(() -> open(Page.DEPOSIT), () -> open(Page.WITHDRAW),
+                () -> open(Page.TRANSFER), () -> open(Page.SAVINGS), () -> open(Page.EXCHANGE), () -> open(Page.ISSUE),
+                () -> open(Page.REDEEM), () -> open(Page.MARKET)));
+        if (data.has("welcomeGift")) y = paneButtons(pane, left, right, y + 4, List.of("新人礼包"),
+                List.of(() -> client.setScreen(new WelcomeGiftScreen(data, this))));
+        y = dashboardTitle(pane, "近期流水", left, right, y + gap);
+        var activity = BankSnapshot.dashboardActivity(data);
+        if (activity.isEmpty()) y = dashboardLine(pane, data.has("dashboardActivity") ? "暂无已记录的存取或汇票流水。" :
+                "当前服务器未提供个人流水。", left, right, y, 0xFFB5BBC3);
+        for (String row : activity) y = dashboardLine(pane, row, left, right, y, 0xFFE2E7ED);
+        y = dashboardTitle(pane, "常用币种", left, right, y + gap);
+        for (String row : BankRates.column(data)) y = dashboardLine(pane, row, left, right, y, 0xFFBCD1E2);
+        pane.finish(y); pane.setScroll(issuanceScroll);
+    }
+
+    private int dashboardTitle(IssuancePane pane, String title, int left, int right, int y) {
+        pane.addBand(left, y, right, y + 17, 0xFF263545);
+        return dashboardLine(pane, title, left, right, y, 0xFFE8D39F) + 2;
+    }
+
+    private int dashboardLine(IssuancePane pane, String full, int left, int right, int y, int color) {
+        int limit = Math.max(1, right - left - 12);
+        pane.addBand(left, y + 1, right, y + 16, 0x80333A48);
+        pane.addTruncated(BankDashboard.shorten(full, limit, textRenderer::getWidth), full, left + 6, y + 5, color, limit);
+        return y + 16;
+    }
+
+    private void initTransfer() {
+        BankLayout.Box port = BankDashboard.viewport(width, height);
+        IssuancePane pane = new IssuancePane(port.x(), port.y(), port.width(), port.height(), this::toggleIssuanceDrawer, this::pickIssuanceDrawer);
+        issuancePane = pane;
+        int left = port.x() + 6, right = port.right() - 10, y = port.y() + 6;
+        var notes = BankSnapshot.heldNotes(data);
+        if (notes.isEmpty()) {
+            y = paneText(pane, "没有可以转给在线玩家的个人币。", left, y, right - left, 0xFFE6E6E6);
+            pane.finish(y); return;
+        }
+        ensureNote(notes);
+        y = paneText(pane, "个人币转账 · 收款人须在线，发送前会再次确认。", left, y, right - left, 0xFFE8D39F);
+        y = placeScrollDrawer(pane, "note", left, right, y + 4, noteChoices(notes), noteName);
+        y = paneText(pane, "收款玩家名", left, y + 5, right - left, 0xFFE6E6E6);
+        TextFieldWidget recipient = new TextFieldWidget(textRenderer, left, y, right - left, 17, Text.literal("收款玩家名"));
+        recipient.setMaxLength(16); recipient.setText(transferRecipient);
+        recipient.setTextPredicate(value -> value.matches("[a-zA-Z0-9_]{0,16}"));
+        recipient.setChangedListener(value -> transferRecipient = value);
+        pane.addControl(recipient, left, y);
+        y = paneText(pane, "转账数量（整数）", left, y + 23, right - left, 0xFFE6E6E6);
+        amount = new TextFieldWidget(textRenderer, left, y, right - left, 17, Text.literal("转账数量"));
+        amount.setMaxLength(24); amount.setText(amountText);
+        amount.setChangedListener(value -> { amountText = value; amountDrafts.remember(value); });
+        pane.addControl(amount, left, y);
+        y = paneButtons(pane, left, right, y + 21, List.of("+1", "+10", "+100", "全部"), List.of(
+                () -> quick("+1"), () -> quick("+10"), () -> quick("+100"), () -> {
+                    var note = findNote(selected("note", noteName));
+                    var balance = note == null ? null : BankDashboard.number(note.balance());
+                    if (balance != null) quick(balance.toBigInteger().toString());
+                    else showNotice("暂无可用于转账的余额。");
+                }));
+        y = paneButtons(pane, left, right, y + 5, List.of("核对转账"), List.of(this::reviewTransfer));
+        pane.finish(y); pane.setScroll(issuanceScroll);
+    }
+
+    private void reviewTransfer() {
+        captureSelections();
+        var note = findNote(noteName);
+        if (note == null || !transferRecipient.matches("[a-zA-Z0-9_]{1,16}") || !amountText.matches("[0-9]{1,24}")
+                || new java.math.BigInteger(amountText).signum() <= 0) {
+            showNotice("请选择个人币，填写收款玩家名及正整数金额。"); return;
+        }
+        String to = transferRecipient;
+        String quantity = amountText;
+        String name = note.name();
+        String command = "bank note transfer " + com.mojang.brigadier.arguments.StringArgumentType.escapeIfRequired(name)
+                + " " + to + " " + quantity;
+        if (command.length() > 200) { showNotice("币名或金额过长。"); return; }
+        client.setScreen(new BankConfirmScreen(this, confirmed -> {
+            client.setScreen(this);
+            if (!confirmed) return;
+            if (client.getNetworkHandler() == null) { showNotice("未连接服务器。"); return; }
+            notice = "已提交转账，等待银行回执。";
+            client.getNetworkHandler().sendChatCommand(command);
+        }, Text.literal("确认个人币转账"), Text.literal("向 " + to + " 转账 " + quantity + " " + name + "？"),
+                Text.literal("确认转出"), Text.literal("返回修改")));
     }
 
     private void addTopButtons() {
@@ -150,21 +264,6 @@ public final class BankTerminalScreen extends Screen {
         BankLayout.Box issue = BankLayout.topRight(this.width, BankLayout.EDGE, BankChrome.ISSUANCE, issueWidth);
         addDrawableChild(ButtonWidget.builder(Text.literal(issue.label()), button -> open(Page.ISSUANCE))
                 .dimensions(issue.x(), issue.y(), issue.width(), issue.height()).build());
-    }
-
-    private void addRow(List<String> labels, int y) {
-        int x = BankLayout.EDGE;
-        int right = this.width - BankLayout.EDGE;
-        if (y == BankLayout.closeY(this.height)) {
-            right -= buttonWidth(BankChrome.CLOSE) + BankLayout.GAP;
-        }
-        int maximumWidth = Math.max(20, (right - x - BankLayout.GAP * (labels.size() - 1)) / labels.size());
-        for (String label : labels) {
-            int width = Math.min(buttonWidth(label), maximumWidth);
-            addDrawableChild(ButtonWidget.builder(Text.literal(label), button -> { if ("新人礼包".equals(label)) client.setScreen(new WelcomeGiftScreen(data, this)); else open(pageFor(label)); })
-                    .dimensions(x, y, width, BankLayout.BUTTON_HEIGHT).build());
-            x += width + BankLayout.GAP;
-        }
     }
 
     private void addClose() {
@@ -660,11 +759,17 @@ public final class BankTerminalScreen extends Screen {
         for (int i = 0; i < flow.boxes().size(); i++) {
             BankLayout.Box box = flow.boxes().get(i);
             Runnable action = actions.get(i);
-            ButtonWidget widget = ButtonWidget.builder(Text.literal(box.label()), button -> action.run())
-                    .dimensions(box.x(), box.y(), box.width(), box.height()).build();
+            ButtonWidget widget = labelButton(box.label(), box.x(), box.y(), box.width(), box.height(), action);
             pane.addControl(widget, box.x(), box.y());
         }
         return flow.bottom();
+    }
+
+    private ButtonWidget labelButton(String label, int x, int y, int w, int h, Runnable action) {
+        String shown = BankDashboard.shorten(label, w - 8, textRenderer::getWidth);
+        var button = ButtonWidget.builder(Text.literal(shown), clicked -> action.run()).dimensions(x, y, w, h);
+        if (!shown.equals(label)) button.tooltip(Tooltip.of(Text.literal(label)));
+        return button.build();
     }
 
     private int paneText(IssuancePane pane, String text, int x, int y, int width, int color) {
@@ -692,7 +797,8 @@ public final class BankTerminalScreen extends Screen {
     }
 
     private BankLayout.Box issuancePort() {
-        return BankLayout.issuancePort(this.width, this.height, issuanceTitleHeight());
+        int y = contentTop() + Math.max(12, issuanceTitleHeight());
+        return new BankLayout.Box("银行业务", mainLeft(), y, mainWidth(), Math.max(0, BankLayout.contentBottom(height) - y));
     }
 
     private int issuanceTitleHeight() {
@@ -971,14 +1077,14 @@ public final class BankTerminalScreen extends Screen {
             amountDrafts.remember(value);
         });
         addDrawableChild(amount);
-        List<String> labels = new ArrayList<>(List.of("1", "5", "10", "64"));
+        List<String> labels = new ArrayList<>(List.of("+1", "+10", "+100"));
         if (includeAll) {
             labels.add("全部");
         }
         int total = 0;
         int[] widths = new int[labels.size()];
         for (int i = 0; i < labels.size(); i++) {
-            widths[i] = "全部".equals(labels.get(i)) ? buttonWidth("全部") : 28;
+            widths[i] = "全部".equals(labels.get(i)) ? buttonWidth("全部") : 34;
             total += widths[i];
         }
         total += BankLayout.GAP * (labels.size() - 1);
@@ -1027,12 +1133,16 @@ public final class BankTerminalScreen extends Screen {
     @Override
     public void render(DrawContext context, int mouseX, int mouseY, float delta) {
         renderBackground(context);
-        drawColumn(context);
+        if (BankChrome.SIDEBAR) drawColumn(context);
         drawPage(context);
         if (issuancePane != null) {
             issuancePane.render(context, mouseX, mouseY, delta);
         }
         super.render(context, mouseX, mouseY, delta);
+        int receiptY = BankLayout.row1Y(height);
+        if (!notice.isBlank() && mouseX >= BankLayout.EDGE && mouseX < width - BankLayout.EDGE
+                && mouseY >= receiptY && mouseY < receiptY + 18)
+            context.drawTooltip(textRenderer, Text.literal(notice), mouseX, mouseY);
         for (Placed item : placed) {
             if (item.inScroll()) {
                 continue;
@@ -1086,6 +1196,8 @@ public final class BankTerminalScreen extends Screen {
 
     private void drawPage(DrawContext context) {
         switch (page) {
+            case HOME -> drawCentered(context, "银行柜台 · 个人总览", contentTop(), 0xFFE8D39F);
+            case TRANSFER -> drawCentered(context, "转给玩家", contentTop(), 0xFFE8D39F);
             case SAVINGS -> drawSavings(context);
             case DEPOSIT -> drawHeading(context, "存入个人存款", "选择货币后，余额显示在列表下方。");
             case WITHDRAW -> drawHeading(context, "取出个人存款", "选择货币后，余额显示在列表下方。");
@@ -1110,11 +1222,12 @@ public final class BankTerminalScreen extends Screen {
             default -> {
             }
         }
-        if (!notice.isBlank() && page != Page.CONFIRM && page != Page.ISSUANCE && page != Page.ISSUANCE_SWITCH && page != Page.ISSUANCE_RESERVE && page != Page.ISSUANCE_RENAME) {
-            if (page != Page.MARKET) {
-                context.drawText(textRenderer, notice, mainLeft(), contentTop(), 0xFFFFCC88, false);
-            }
-            // Market feedback occupies the help line instead of covering the first selector.
+        if (!notice.isBlank()) {
+            int y = BankLayout.row1Y(height);
+            int x = BankLayout.EDGE;
+            context.fill(x, y, width - x, y + 18, 0xF0233341);
+            context.drawText(textRenderer, BankDashboard.shorten(notice, width - 2 * x - 12, textRenderer::getWidth),
+                    x + 6, y + 5, 0xFFFFD58E, false);
         }
     }
 
@@ -1466,16 +1579,34 @@ public final class BankTerminalScreen extends Screen {
     }
 
     private void quick(String shown) {
-        amountText = shown;
-        if (amount != null) {
-            amount.setText(shown);
-        }
-        submit();
+        String next = shown.startsWith("+") ? BankDashboard.add(amountText, shown.substring(1)) : shown;
+        amountText = next;
+        amountDrafts.remember(next);
+        if (amount != null) amount.setText(next);
     }
 
     private void submit() {
         captureSelections();
         String quantity = QuantityTokens.token(amountText);
+        var numeric = BankDashboard.number(quantity);
+        if (page != Page.REDEEM && !"all".equals(quantity) && (numeric == null || numeric.signum() <= 0)) {
+            showNotice("请输入有效的正数金额。"); return;
+        }
+        if ((page == Page.WITHDRAW || page == Page.ISSUE)
+                && ("all".equals(quantity) || numeric != null && numeric.compareTo(java.math.BigDecimal.valueOf(1000)) >= 0)) {
+            String operation = page == Page.WITHDRAW ? "取款" : "开立汇票";
+            String currency = currencyName(selected("pay", payId));
+            client.setScreen(new BankConfirmScreen(this, yes -> {
+                client.setScreen(this);
+                if (yes) submitSelected(quantity);
+            }, Text.literal("确认" + operation), Text.literal(operation + "：" + ("all".equals(quantity) ? "全部" : quantity) + " " + currency),
+                    Text.literal("确认"), Text.literal("返回修改")));
+            return;
+        }
+        submitSelected(quantity);
+    }
+
+    private void submitSelected(String quantity) {
         switch (page) {
             case DEPOSIT -> sendIfPresent(selected("pay", payId), () -> BankActions.deposit(selected("pay", payId), quantity));
             case WITHDRAW -> {
@@ -1793,15 +1924,15 @@ public final class BankTerminalScreen extends Screen {
     }
 
     private int mainLeft() {
-        return BankLayout.mainLeft(this.width);
+        return BankChrome.SIDEBAR ? BankLayout.mainLeft(this.width) : BankDashboard.viewport(width, height).x();
     }
 
     private int mainRight() {
-        return BankLayout.mainRight(this.width);
+        return BankChrome.SIDEBAR ? BankLayout.mainRight(this.width) : BankDashboard.viewport(width, height).right();
     }
 
     private int mainWidth() {
-        return BankLayout.mainWidth(this.width);
+        return Math.max(0, mainRight() - mainLeft());
     }
 
     private int contentTop() {

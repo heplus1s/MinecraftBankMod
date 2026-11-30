@@ -29,10 +29,10 @@ final class SystemFundingUi {
                 var capacity = books.systemRecallCapacity(account);
                 boolean recall = "recall".equals(direction);
                 if (recall && capacity.available().compareTo(amount) < 0) {
-                    player.sendMessage(Text.literal("可拨回央行券不足，不动用待结算款"), false); return;
+                    receipt(player, "可拨回央行券不足，不动用待结算款"); return;
                 }
                 if (!recall && capacity.treasury().compareTo(amount) < 0) {
-                    player.sendMessage(Text.literal("央行自有央行券不足，请先注资；不会动用玩家存款"), false); return;
+                    receipt(player, "央行自有央行券不足，请先注资；不会动用玩家存款"); return;
                 }
                 JsonObject plan = new JsonObject();
                 plan.addProperty("account", account); plan.addProperty("direction", direction);
@@ -56,7 +56,7 @@ final class SystemFundingUi {
             }
             if (!"admin-funding-confirm".equals(parts[0]) || previous == null
                     || System.currentTimeMillis() > session.fundingExpires || !matches(previous, parts)) {
-                player.sendMessage(Text.literal("划转预览已失效，请重新预览"), false); return;
+                receipt(player, "划转预览已失效，请重新预览"); return;
             }
             String account = previous.get("account").getAsString();
             BigDecimal amount = get(previous, "amount");
@@ -68,10 +68,14 @@ final class SystemFundingUi {
                                     get(previous, "settledAvailable"), get(previous, "available"), get(previous, "incomingHeld")))
                     : book.fundSystemAccount(player.getUuid(), player.hasPermissionLevel(2), account, amount,
                             get(previous, "source"), get(previous, "target")));
-            player.sendMessage(Text.literal(result.message()), false);
+            receipt(player, result.message());
         } catch (RuntimeException invalid) {
-            player.sendMessage(Text.literal("划转未完成，请检查金额并重新预览"), false);
+            receipt(player, "划转未完成，请检查金额并重新预览");
         }
+    }
+    private static void receipt(ServerPlayerEntity player, String text) {
+        BankUiNetwork.recordReceipt(player, text);
+        player.sendMessage(Text.literal(text), false);
     }
     static boolean matches(JsonObject preview, String[] parts) {
         return preview.has("token") ? parts.length == 2 && preview.get("token").getAsString().equals(parts[1])

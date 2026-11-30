@@ -39,7 +39,7 @@ final class IssuancePane {
 
     private record Band(int left, int top, int right, int bottom, int color) {}
 
-    private record Line(String text, int x, int y, int color) {
+    private record Line(String text, int x, int y, int color, String full, int availableWidth) {
     }
 
     IssuancePane(int x, int y, int width, int height, Consumer<String> onToggle, BiConsumer<String, ChoiceListWidget> onPick) {
@@ -60,7 +60,11 @@ final class IssuancePane {
     }
 
     void addLine(String text, int lineX, int lineY, int color) {
-        lines.add(new Line(text, lineX, lineY, color));
+        lines.add(new Line(text, lineX, lineY, color, null, 0));
+    }
+
+    void addTruncated(String shown, String full, int x, int y, int color, int width) {
+        lines.add(new Line(shown, x, y, color, shown.equals(full) ? null : full, width));
     }
 
     void addBand(int left, int top, int right, int bottom, int color) {
@@ -109,6 +113,17 @@ final class IssuancePane {
         }
         frame(context);
         drawBar(context);
+        if (contains(mouseX, mouseY)) {
+            for (Line line : lines) {
+                int yy = line.y - scroll;
+                if (line.full != null && mouseX >= line.x && mouseX < line.x + line.availableWidth
+                        && mouseY >= yy && mouseY < yy + 10) {
+                    var font = net.minecraft.client.MinecraftClient.getInstance().textRenderer;
+                    context.drawTooltip(font, net.minecraft.text.Text.literal(line.full), mouseX, mouseY);
+                    break;
+                }
+            }
+        }
     }
 
     void clearFocus() {

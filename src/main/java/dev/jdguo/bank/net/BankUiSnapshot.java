@@ -104,6 +104,7 @@ public final class BankUiSnapshot {
         o.add("currencies", currencies);
         o.add("accounts", accounts);
         o.add("central", central);
+        if (!admin) o.add("dashboardActivity", dashboardActivity(books, player));
         if (admin) {
             if (copperRate != null) o.addProperty("copperPerDiamondExact", copperRate.stripTrailingZeros().toPlainString());
             BigDecimal noteQuote = centralNote == null ? null : books.unitsPer("diamond", centralNote.id());
@@ -487,6 +488,38 @@ public final class BankUiSnapshot {
         row.addProperty("detail", currency + "  " + CompactFormat.format(amount));
         return row;
     }
+    /** Reuse only the viewer's already recorded cash and check events; never put account IDs in this projection. */
+    static JsonArray dashboardActivity(BankBooks books, UUID viewer) {
+        JsonArray rows = new JsonArray();
+        for (var event : books.adminActivity()) {
+            if (!viewer.equals(event.player())) continue;
+            String title = switch (event.action()) {
+                case "deposit" -> "存入";
+                case "withdraw" -> "取出";
+                case "billIssue" -> "开立汇票";
+                case "billRedeem" -> "兑付汇票";
+                default -> null;
+            };
+            if (title == null) continue;
+            var def = books.currency(event.currency());
+            String name = def == null ? "其他币种" : def.name();
+            if (def == null && event.currency().startsWith("personal:")) {
+                try {
+                    var note = books.personalNoteById(UUID.fromString(event.currency().substring(9)));
+                    if (note != null) name = note.name();
+                } catch (IllegalArgumentException ignored) { /* Unknown legacy currency. */ }
+            }
+            JsonObject row = new JsonObject();
+            row.addProperty("time", event.time());
+            row.addProperty("action", title);
+            row.addProperty("currency", name);
+            row.addProperty("amount", event.amount().toString());
+            rows.add(row);
+            if (rows.size() >= 6) break;
+        }
+        return rows;
+    }
+
     static JsonArray recentFunding(JsonArray log, boolean includeRecalls) {
         JsonArray recent = new JsonArray();
         int shopCount = 0, landCount = 0;
