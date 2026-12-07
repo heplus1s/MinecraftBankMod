@@ -130,6 +130,115 @@ public final class BankBooks {
     private final Map<String, BigDecimal> alphas = new LinkedHashMap<>();
     private final java.util.Set<UUID> imported = new java.util.LinkedHashSet<>();
 
+
+    /** Generic escrow receipts have their own namespace and survive copyExact/reload. */
+    private final JsonObject contractEscrows = new JsonObject();
+
+    private static boolean escrowId(String id) { return id != null && !id.isBlank() && id.length() <= 128; }
+
+    public dev.jdguo.bank.api.ContractEscrow.Status contractEscrowStatus(String contractId) {
+        JsonObject row = contractEscrows.getAsJsonObject(contractId);
+        if (row == null) return new dev.jdguo.bank.api.ContractEscrow.Status(
+                dev.jdguo.bank.api.ContractEscrow.State.NONE, null, null, null,
+                BigInteger.ZERO, BigInteger.ZERO, BigInteger.ZERO);
+        return new dev.jdguo.bank.api.ContractEscrow.Status(
+                dev.jdguo.bank.api.ContractEscrow.State.valueOf(row.get("state").getAsString()),
+                UUID.fromString(row.get("payer").getAsString()), UUID.fromString(row.get("payee").getAsString()),
+                row.get("currency").getAsString(), row.get("locked").getAsBigInteger(),
+                row.get("released").getAsBigInteger(), row.get("refunded").getAsBigInteger());
+    }
+
+    private TxResult escrowReplay(JsonObject row, String operationId, JsonArray request) {
+        JsonObject prior = row.getAsJsonObject("operations").getAsJsonObject(operationId);
+        if (prior == null) return null;
+        return request.equals(prior.getAsJsonArray("request"))
+                ? TxResult.ok(prior.get("amount").getAsBigInteger(), prior.get("message").getAsString())
+                : TxResult.fail("operation_conflict", "Operation does not match original request");
+    }
+
+    private TxResult escrowRecord(JsonObject row, String operationId, JsonArray request, BigInteger amount, String message) {
+        JsonObject operation = new JsonObject();
+        operation.add("request", request); operation.addProperty("amount", amount.toString()); operation.addProperty("message", message);
+        row.getAsJsonObject("operations").add(operationId, operation);
+        return TxResult.ok(amount, message);
+    }
+
+    public TxResult freezeContractEscrow(UUID payer, UUID payee, String currency, BigInteger amount,
+                                         String contractId, String operationId) {
+        if (!escrowId(contractId) || !escrowId(operationId)) return TxResult.fail("bad_reference", "Invalid escrow identifier");
+        if (payer == null || payee == null || payer.equals(payee) || amount == null || amount.signum() <= 0)
+            return TxResult.fail("bad_amount", "Invalid escrow parties or amount");
+        JsonArray request = new JsonArray();
+        request.add("freeze"); request.add(payer.toString()); request.add(payee.toString()); request.add(currency); request.add(amount.toString());
+        JsonObject row = contractEscrows.getAsJsonObject(contractId);
+        if (row != null) {
+            TxResult replay = escrowReplay(row, operationId, request);
+            return replay != null ? replay : TxResult.fail("contract_conflict", "Contract already exists");
+        }
+        UUID personal = nestedId(currency);
+        if (personal == null && need(currency) == null || personal != null && !personalTradingAllowed(personalNoteById(personal)))
+            return TxResult.fail("unknown_currency", "Unknown or unavailable currency");
+        BigDecimal total = new BigDecimal(amount);
+        BigDecimal available = personal == null ? balanceExact(payer, currency)
+                : personalHoldingExact(personal, payer).subtract(new BigDecimal(personalLockedOffer(personal, payer)));
+        if (available.compareTo(total) < 0) return TxResult.fail("insufficient_funds", "Not enough unencumbered funds");
+        if (personal == null) debitBalance(payer, currency, amount);
+        else setPersonalExact(personal, payer, personalHoldingExact(personal, payer).subtract(total));
+        row = new JsonObject();
+        row.addProperty("payer", payer.toString()); row.addProperty("payee", payee.toString()); row.addProperty("currency", currency);
+        row.addProperty("state", "FROZEN"); row.addProperty("locked", amount.toString());
+        row.addProperty("released", "0"); row.addProperty("refunded", "0"); row.add("operations", new JsonObject());
+        contractEscrows.add(contractId, row);
+        return escrowRecord(row, operationId, request, amount, "Contract funds frozen");
+    }
+
+    public TxResult releaseContractEscrow(String contractId, String operationId) {
+        return closeContractEscrow(contractId, operationId, null);
+    }
+
+    /** Pay floor(locked * ratio) whole units; all remaining units return to the original savings/holding bucket. */
+    public TxResult settleContractEscrow(String contractId, String operationId, BigDecimal ratio) {
+        if (ratio == null || ratio.signum() < 0 || ratio.compareTo(BigDecimal.ONE) > 0)
+            return TxResult.fail("bad_ratio", "Ratio must be in [0,1]");
+        return closeContractEscrow(contractId, operationId, ratio);
+    }
+
+    private TxResult closeContractEscrow(String contractId, String operationId, BigDecimal ratio) {
+        if (!escrowId(contractId) || !escrowId(operationId)) return TxResult.fail("bad_reference", "Invalid escrow identifier");
+        JsonObject row = contractEscrows.getAsJsonObject(contractId);
+        if (row == null) return TxResult.fail("unknown_contract", "No escrow for contract");
+        JsonArray request = new JsonArray(); request.add(ratio == null ? "release" : "settle");
+        if (ratio != null) request.add(ratio.stripTrailingZeros().toPlainString());
+        TxResult replay = escrowReplay(row, operationId, request);
+        if (replay != null) return replay;
+        if (!"FROZEN".equals(row.get("state").getAsString())) return TxResult.fail("contract_closed", "Escrow already closed");
+        BigInteger locked = row.get("locked").getAsBigInteger();
+        BigInteger paid = ratio == null ? locked : new BigDecimal(locked).multiply(ratio).setScale(0, RoundingMode.FLOOR).toBigIntegerExact();
+        BigInteger refund = locked.subtract(paid);
+        String currency = row.get("currency").getAsString();
+        UUID payer = UUID.fromString(row.get("payer").getAsString()), payee = UUID.fromString(row.get("payee").getAsString());
+        UUID personal = nestedId(currency);
+        if (personal == null) {
+            if (paid.signum() > 0) creditBalance(payee, currency, paid);
+            if (refund.signum() > 0) creditBalance(payer, currency, refund);
+        } else {
+            if (paid.signum() > 0) setPersonalExact(personal, payee, personalHoldingExact(personal, payee).add(new BigDecimal(paid)));
+            if (refund.signum() > 0) setPersonalExact(personal, payer, personalHoldingExact(personal, payer).add(new BigDecimal(refund)));
+        }
+        row.addProperty("locked", "0"); row.addProperty("released", paid.toString()); row.addProperty("refunded", refund.toString());
+        row.addProperty("state", ratio == null ? "RELEASED" : "SETTLED");
+        return escrowRecord(row, operationId, request, paid, ratio == null ? "Contract payment released" : "Contract settled and remainder refunded");
+    }
+
+    private BigDecimal contractEscrowLocked(String currency) {
+        BigInteger total = BigInteger.ZERO;
+        for (var entry : contractEscrows.entrySet()) {
+            JsonObject row = entry.getValue().getAsJsonObject();
+            if (currency.equals(row.get("currency").getAsString())) total = total.add(row.get("locked").getAsBigInteger());
+        }
+        return new BigDecimal(total);
+    }
+
     private final Map<String, String> marketReceipts = new LinkedHashMap<>();
     private static final String TOLL_STATE_MARKER = "__bank_toll_authority_v1__";
     private long tollStateRevision;
@@ -6330,6 +6439,7 @@ public final class BankBooks {
         JsonObject marketReceiptsJson = new JsonObject();
         marketReceipts.forEach(marketReceiptsJson::addProperty);
         root.add("marketReceipts", marketReceiptsJson);
+        root.add("contractEscrows", contractEscrows.deepCopy());
         root.add("tollState", tollState());
         JsonObject welcome = new JsonObject();
         welcome.addProperty("enabled", welcomeEnabled); welcome.addProperty("currency", welcomeCurrency);
@@ -6672,6 +6782,7 @@ public final class BankBooks {
             } else if (books.tollStateRevision != 0) throw new IllegalStateException("Missing toll payload");
         }
         books.checkpoint = root.has("checkpoint") ? root.get("checkpoint").getAsLong() : 0;
+        if (root.has("contractEscrows")) root.getAsJsonObject("contractEscrows").entrySet().forEach(e -> books.contractEscrows.add(e.getKey(), e.getValue().deepCopy()));
         if (root.has("marketReceipts")) {
             root.getAsJsonObject("marketReceipts").entrySet().forEach(entry ->
                     books.marketReceipts.put(entry.getKey(), entry.getValue().getAsString()));
@@ -7107,7 +7218,7 @@ public final class BankBooks {
     }
 
     private BigDecimal bookSavingsExact(String currency) {
-        return Money.of(claimsExact(currency)
+        return Money.of(claimsExact(currency).add(contractEscrowLocked(currency))
                 .add(externalCashExact(currency))
                 .add(settledAssets.values().stream().map(row -> row.getOrDefault(currency, Money.ZERO)).reduce(Money.ZERO, BigDecimal::add))
                 .add(shopExact(currency))
@@ -7220,7 +7331,7 @@ public final class BankBooks {
     }
 
     private BigDecimal holdingTotalExact(UUID noteId) {
-        BigDecimal sum = shopPersonal.getOrDefault(noteId, Money.ZERO).add(personalRecovered(noteId))
+        BigDecimal sum = shopPersonal.getOrDefault(noteId, Money.ZERO).add(personalRecovered(noteId)).add(contractEscrowLocked("personal:" + noteId))
                 .add(treasuryExact("personal:" + noteId));
         for (JsonObject receipt : clearingReceipts.values()) {
             if (deliveryPending(receipt) && receipt.has("kind") && "issuer-offer-payout".equals(receipt.get("kind").getAsString())
