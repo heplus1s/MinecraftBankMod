@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "bankmod",
-  "version": "1.0.32",
+  "version": "1.0.33",
   "name": "Central Bank",
   "description": "Server-side multi-currency bank for vanilla Minecraft 1.20.1 clients. Ledger, dynamic FX, checks, and credit live on the server, including singleplayer.",
   "authors": [
