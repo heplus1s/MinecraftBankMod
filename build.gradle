@@ -49,6 +49,10 @@ test {
 }
 
 jar {
+    // Loom generates the same refmap also present in the reconstructed resources.
+    filesMatching('bankmod-refmap.json') {
+        duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    }
     from('LICENSE') {
         rename { "${it}_${project.base.archivesName.get()}" }
     }
