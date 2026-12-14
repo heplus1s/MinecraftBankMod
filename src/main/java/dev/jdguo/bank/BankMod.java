@@ -107,7 +107,17 @@ public final class BankMod implements ModInitializer {
             long day = server.getOverworld().getTime() / 24000L;
             BankBooks.InterestDay interest = BankRuntime.books().accrueInterest(day);
             if (interest.moved()) {
-                BankRuntime.save();
+                // A successful macro transaction also checkpoints today's interest.
+                // No registry scan, copy or transaction on ordinary ticks.
+                if (!BankRuntime.books().sovereignMacroDue(day)) {
+                    BankRuntime.save();
+                } else {
+                    var macro = BankRuntime.transact(book -> book.runSovereignMacro(day));
+                    if (!macro.success()) {
+                        BankRuntime.LOGGER.warn("主权汇率日切未提交，MC 日 {}，原因 {}", day, macro.code());
+                        BankRuntime.save();
+                    }
+                }
                 for (BankBooks.InterestCredit credit : interest.credits()) {
                     ServerPlayerEntity paid = server.getPlayerManager().getPlayer(credit.player());
                     if (paid != null && credit.amount().signum() > 0) {

@@ -333,6 +333,13 @@ public final class BankAdminScreen extends Screen {
         String raw = BankSnapshot.text(source, key);
         return raw == null || raw.isBlank() ? "暂无数据" : raw;
     }
+    private void sovereignQuotes(JsonObject dashboard) {
+        if (!dashboard.has("sovereignQuotes")) return;
+        for (var quote : dashboard.getAsJsonArray("sovereignQuotes")) {
+            lines.add(value(quote.getAsJsonObject(), "display"));
+        }
+    }
+
     private void adjustmentPage(int x, int w) {
         int half = (w - 4) / 2;
         boolean reserve = channel == CentralChannel.FX_DEFEND_SELL;
@@ -368,6 +375,7 @@ public final class BankAdminScreen extends Screen {
                 lines.add("可用准备金折钻 " + value(d, "diamondEquivalentFree") + "  ·  抵押可发 " + value(d, "collateralRoom"));
                 lines.add("政策信用剩余 " + value(d, "creditPolicyRoom") + "  ·  " + value(d, "mode"));
                 lines.add("官方汇率 " + value(d, "officialRate") + " 钻石 / " + centralName());
+                sovereignQuotes(d);
             } else lines.add(BankRates.bankNoteQuote(data));
             lines.add("央行自有央行券 " + BankOverview.field(data, "note", "treasury"));
             if (reserve) {
@@ -390,6 +398,7 @@ public final class BankAdminScreen extends Screen {
             lines.add("抵押可发 " + value(before, "collateralRoom") + " → " + value(after, "collateralRoom"));
             lines.add("政策信用 " + value(before, "creditPolicyRoom") + " → " + value(after, "creditPolicyRoom")
                     + "  ·  " + value(before, "mode"));
+            sovereignQuotes(after);
         }
         if (reserve) lines.add(metal + "准备金 " + value(q, "reserveBefore") + " → " + value(q, "reserveAfter"));
         lines.add("央行自有" + (reserve ? metal : centralName()) + " " + value(q, "treasuryBefore") + " → " + value(q, "treasuryAfter"));

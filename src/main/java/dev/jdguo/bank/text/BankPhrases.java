@@ -240,6 +240,9 @@ public final class BankPhrases {
         lines.add(new Spoken("抵押可发 " + collateral, "Collateral room " + collateral, Tone.AQUA));
         lines.add(new Spoken("政策信用 " + credit + "  " + before.mode(), "Credit room " + credit + "  " + before.mode(), Tone.AQUA));
         lines.add(new Spoken("官方汇率（钻石/券） " + rate, "Diamonds per note " + rate, Tone.AQUA));
+        for (var quote : after.sovereignQuotes()) {
+            lines.add(new Spoken(quote.display(), quote.display(), Tone.GRAY));
+        }
         lines.add(new Spoken("央行自有储蓄 " + treasury + " " + q.currency(), "Treasury " + treasury + " " + q.currency(), Tone.GRAY));
         if (q.target() != null) {
             String transfer = Money.stored(q.reserveBefore()) + " → " + Money.stored(q.reserveAfter()) + " " + q.currency();

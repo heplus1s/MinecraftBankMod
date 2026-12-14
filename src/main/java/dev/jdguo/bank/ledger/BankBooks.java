@@ -30,6 +30,12 @@ import dev.jdguo.bank.market.Redemption;
 import dev.jdguo.bank.market.SecondaryClearing;
 import dev.jdguo.bank.market.SwapTrade;
 import dev.jdguo.bank.outlet.OutletPoint;
+import dev.jdguo.bank.sovereign.CurrencyUnion;
+import dev.jdguo.bank.sovereign.ExchangeRateRegime;
+import dev.jdguo.bank.sovereign.FreeFloatStance;
+import dev.jdguo.bank.sovereign.SovereignCurrency;
+import dev.jdguo.bank.sovereign.SovereignQuote;
+import dev.jdguo.bank.sovereign.SovereignRegistry;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -54,6 +60,7 @@ public final class BankBooks {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().serializeNulls().create();
 
     private final Map<String, CurrencyDef> currencies;
+    private final SovereignRegistry sovereigns = new SovereignRegistry();
     /** Central-owned savings. Never migrated from customer custody; old saves start at zero. */
     private final Map<String, BigDecimal> treasury = new LinkedHashMap<>();
     private final JsonArray systemFundingLog = new JsonArray();
@@ -3321,6 +3328,65 @@ public final class BankBooks {
         return null;
     }
 
+    /** Sovereign operations are applied to the candidate ledger inside BankRuntime.transact. */
+    public TxResult registerSovereign(UUID issuerId, UUID treasuryAccountId, String currencyId,
+                                      ExchangeRateRegime regime, long pegOrCenterEMicro) {
+        if (currencies.containsKey(currencyId)) return TxResult.fail("currency_conflict", "Currency id already in use");
+        return sovereigns.register(issuerId, treasuryAccountId, currencyId, regime, pegOrCenterEMicro);
+    }
+
+    public SovereignCurrency sovereignCurrency(String id) { return sovereigns.find(id); }
+    public CurrencyUnion currencyUnion(String id) { return sovereigns.union(id); }
+    public List<SovereignQuote> sovereignQuotes() { return sovereigns.quotes(); }
+
+    public TxResult configureSovereign(String id, ExchangeRateRegime regime, long pegEMicro, long bandHalfMicro,
+                                        FreeFloatStance stance, BigDecimal dailyBudget) {
+        return sovereigns.configure(id, regime, pegEMicro, bandHalfMicro, stance, dailyBudget);
+    }
+
+    public TxResult joinCurrencyUnion(String unionId, String leadId, String memberId) {
+        return sovereigns.join(unionId, leadId, memberId);
+    }
+
+    /** Explicit appropriation only. No day-cycle operation can debit the treasury. */
+    public TxResult fundSovereignReserve(String id, BigDecimal notes) {
+        var c = sovereigns.find(id);
+        if (c == null) return SovereignRegistry.unknown();
+        return postSovereignNotes(id, c.treasuryAccountId(), notes, true);
+    }
+
+    /** Prefund the public market side of a surplus with existing note claims. */
+    public TxResult postSovereignInflow(String id, UUID source, BigDecimal notes) {
+        if (sovereigns.find(id) == null) return SovereignRegistry.unknown();
+        return postSovereignNotes(id, source, notes, false);
+    }
+
+    private TxResult postSovereignNotes(String id, UUID source, BigDecimal notes, boolean reserve) {
+        if (source == null || !SovereignRegistry.positive(notes)) return TxResult.fail("bad_amount", "Invalid note funding");
+        if (balanceExact(source, "note").compareTo(notes) < 0)
+            return TxResult.fail("insufficient_funds", "Not enough notes");
+        debitBalance(source, "note", notes);
+        sovereigns.receiveNotes(id, notes, reserve);
+        return TxResult.ok(Money.units(notes), "Sovereign notes posted");
+    }
+
+    public TxResult issueSovereignToMarket(String id, BigDecimal amount) {
+        return sovereigns.issueToMarket(id, amount);
+    }
+
+    public TxResult recordSovereignTrade(String id, BigDecimal localVolume) {
+        if (localVolume == null) return TxResult.fail("bad_amount", "Missing trade volume");
+        return sovereigns.recordActivity(id, localVolume, Money.ZERO);
+    }
+
+    public TxResult recordSovereignOutflow(String id, BigDecimal notes) {
+        if (notes == null) return TxResult.fail("bad_amount", "Missing outflow");
+        return sovereigns.recordActivity(id, Money.ZERO, notes);
+    }
+
+    public boolean sovereignMacroDue(long worldDay) { return sovereigns.due(worldDay); }
+    public TxResult runSovereignMacro(long worldDay) { return sovereigns.run(worldDay); }
+
     public long lastInterestDay() { return lastInterestDay; }
 
     /**
@@ -6168,6 +6234,9 @@ public final class BankBooks {
 
     public void applyPolicy(BankConfig config) {
         config.validate();
+        for (CurrencyDef def : config.currencies()) {
+            if (sovereigns.find(def.id()) != null) throw new IllegalArgumentException("Reserved sovereign currency id: " + def.id());
+        }
         this.feeFraction = config.feeFraction();
         this.interestFraction = config.interestFraction();
         this.personalInterestFraction = config.personalInterestFraction();
@@ -6520,6 +6589,7 @@ public final class BankBooks {
         root.addProperty("currencyNameVersion", 1);
         root.addProperty("centralIssuanceTreasuryVersion", 1);
         root.addProperty("version", SNAPSHOT_VERSION);
+        sovereigns.write(root);
         root.addProperty("issuancePolicyVersion", 1);
         root.addProperty("creditPolicyCeiling", creditPolicyCeiling.toString());
         root.addProperty("creditPolicyCeilingMode", creditPolicyCeilingMode.name());
@@ -7013,6 +7083,7 @@ public final class BankBooks {
         for (CurrencyDef def : defs.values()) {
             books.supplies.putIfAbsent(def.id(), openingSupply(def));
         }
+        books.sovereigns.read(root, books.currencies.keySet());
         if (root.has("accounts")) {
             for (Map.Entry<String, JsonElement> entry : root.getAsJsonObject("accounts").entrySet()) {
                 UUID id = UUID.fromString(entry.getKey());
@@ -7316,6 +7387,7 @@ public final class BankBooks {
 
     private BigDecimal bookSavingsExact(String currency) {
         return Money.of(claimsExact(currency).add(contractEscrowLocked(currency))
+                .add("note".equals(currency) ? sovereigns.noteClaims() : Money.ZERO)
                 .add(externalCashExact(currency))
                 .add(settledAssets.values().stream().map(row -> row.getOrDefault(currency, Money.ZERO)).reduce(Money.ZERO, BigDecimal::add))
                 .add(shopExact(currency))
