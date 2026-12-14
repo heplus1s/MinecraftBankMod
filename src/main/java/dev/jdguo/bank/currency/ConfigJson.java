@@ -51,6 +51,7 @@ public final class ConfigJson {
             o.addProperty("initialLiability", def.initialLiability().toString());
             o.addProperty("alphaPermille", def.alphaPermille().toPlainString());
             o.addProperty("issuable", def.issuable());
+            if (def.kind() == CurrencyKind.VIRTUAL) o.addProperty("issuanceBackingMode", def.issuanceBackingMode().name());
             if (def.backing() != null) {
                 o.addProperty("backing", def.backing());
                 o.addProperty("parPerBacking", def.parPerBacking().toPlainString());
@@ -133,7 +134,8 @@ public final class ConfigJson {
                 backing,
                 o.has("parPerBacking") ? decimal(o.get("parPerBacking")) : null,
                 o.has("haircut") ? decimal(o.get("haircut")) : null,
-                o.has("minReserveRatio") ? decimal(o.get("minReserveRatio")) : null);
+                o.has("minReserveRatio") ? decimal(o.get("minReserveRatio")) : null,
+                IssuanceBackingMode.parse(text(o, "issuanceBackingMode", null)));
     }
 
     private static String text(JsonObject o, String key, String fallback) {

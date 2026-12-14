@@ -3,12 +3,16 @@ package dev.jdguo.bank.gui;
 import dev.jdguo.bank.api.MarketSettlement;
 import dev.jdguo.bank.currency.CurrencyDef;
 import dev.jdguo.bank.currency.CurrencyKind;
+import dev.jdguo.bank.currency.IssuanceBackingMode;
 import dev.jdguo.bank.instruments.CheckItems;
 import dev.jdguo.bank.instruments.NotePaper;
 import dev.jdguo.bank.instruments.PaperTake;
 import dev.jdguo.bank.instruments.PresentedCheck;
 import dev.jdguo.bank.instruments.PresentedNote;
 import dev.jdguo.bank.ledger.BankBooks;
+import dev.jdguo.bank.ledger.CentralChannel;
+import dev.jdguo.bank.ledger.CentralDashboard;
+import dev.jdguo.bank.net.CentralAdjustmentUi;
 import dev.jdguo.bank.ledger.Money;
 import dev.jdguo.bank.ledger.CompactFormat;
 import dev.jdguo.bank.ledger.Supply;
@@ -61,6 +65,11 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
     private int receiveIndex = 2;
     private int checkIndex;
     private int adminIndex;
+    private static final String[] CENTRAL_AMOUNTS = {"1000", "1000000", "100000000", "1", "10", "100"};
+    private static final String[] CENTRAL_TARGETS = {"1", "2", "5", "10", "0.1", "0.5"};
+    private int centralAmount;
+    private int centralTarget;
+    private String centralMetal = "diamond";
     private int marketIndex;
     private int marketMode;
     private int swapPayIndex;
@@ -378,6 +387,10 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
             }
             return;
         }
+        if (action.startsWith("central:")) {
+            if (page == Page.MANAGEMENT && player.hasPermissionLevel(2)) centralAction(player, action);
+            return;
+        }
         if (action.startsWith("welcome:")) {
             welcomeAction(player, action);
             return;
@@ -401,7 +414,10 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
             }
             case "ck:cur" -> checkIndex = (checkIndex + 1) % currencies.size();
             case "ck:payee" -> payeeSelf = !payeeSelf;
-            case "ad:cur" -> adminIndex = nextIssuable(currencies, adminIndex);
+            case "ad:cur" -> {
+                CentralAdjustmentUi.cancel(player, null);
+                adminIndex = nextIssuable(currencies, adminIndex);
+            }
             case "ad:freeze" -> {
                 if (!player.hasPermissionLevel(2)) {
                     return;
@@ -415,13 +431,13 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
                     return;
                 }
                 CurrencyDef note = currencies.get(Math.floorMod(adminIndex, currencies.size()));
-                BigInteger room = books.backedRoom(note);
+                BigInteger room = books.issuableRoom(note);
                 TxResult result = room.signum() <= 0
-                        ? TxResult.fail("over_cap", "over cap")
-                        : books.creditBacked(player.getUuid(), note.id(), room);
+                        ? TxResult.fail(books.effectiveMode(note) == IssuanceBackingMode.FULL_RESERVE
+                                ? "over_cap" : "over_policy", "发行额度不足")
+                        : BankRuntime.transact(book -> book.creditByPolicy(player.getUuid(), note.id(), room));
                 if (result.success()) {
-                    BankRuntime.save();
-                    tell(player, BankPhrases.credit(books, "backed", note.id(), result.amount(), player.getName().getString()));
+                    tell(player, BankPhrases.credit(BankRuntime.books(), "backed", note.id(), result.amount(), null));
                 } else {
                     tell(player, BankPhrases.failure(BankPhrases.Kind.CREDIT_BACKED, result.code(), note.id(), null));
                 }
@@ -487,11 +503,10 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
                     CurrencyDef note = currencies.get(Math.floorMod(adminIndex, currencies.size()));
                     boolean retire = action.startsWith("ad:retire:");
                     BigInteger amount = new BigInteger(action.substring(action.lastIndexOf(':') + 1));
-                    TxResult result = retire
-                            ? books.retire(player.getUuid(), note.id(), amount)
-                            : books.creditUnbacked(player.getUuid(), note.id(), amount);
+                    TxResult result = BankRuntime.transact(book -> retire
+                            ? book.retire(player.getUuid(), note.id(), amount)
+                            : book.creditUnbacked(player.getUuid(), note.id(), amount));
                     if (result.success()) {
-                        BankRuntime.save();
                         tell(player, BankPhrases.credit(books, retire ? "retire" : "unbacked", note.id(), result.amount(), player.getName().getString()));
                     } else {
                         tell(player, BankPhrases.failure(retire ? BankPhrases.Kind.RETIRE : BankPhrases.Kind.CREDIT_UNBACKED, result.code(), note.id(), null));
@@ -1065,23 +1080,22 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
         BankBooks books = BankRuntime.books();
         inventory.setStack(27, marker(Items.CHEST, Text.literal("一次性礼包设置").formatted(Formatting.GOLD),
                 List.of(Text.literal("配置币种、每人数量及启用状态"), Text.literal("央行自有储蓄出资；不重置领取记录")), "nav:welcome-admin", 1));
-        inventory.setStack(0, marker(Items.PAPER,
-                Text.literal("M0  " + CompactFormat.formatAggregate(books.centralM0Exact())).formatted(Formatting.WHITE),
-                List.of(Text.literal("已登记有效央行券纸币，不含央行自有储蓄").formatted(Formatting.DARK_GRAY)),
-                "noop", 1));
-        inventory.setStack(2, marker(Items.PAPER,
-                Text.literal("M1  " + CompactFormat.formatAggregate(books.centralM1Exact())).formatted(Formatting.WHITE),
-                List.of(Text.literal("M0 + 央行券存款；不含央行自有储蓄").formatted(Formatting.DARK_GRAY)),
-                "noop", 1));
-        inventory.setStack(6, marker(Items.MAP,
-                Text.literal("M2  " + CompactFormat.formatAggregate(books.centralM2())).formatted(Formatting.WHITE),
-                List.of(Text.literal("M1 + 按当前价格折算的准货币；不能与 M0/M1 相加").formatted(Formatting.DARK_GRAY)),
-                "noop", 1));
-        inventory.setStack(8, marker(Items.GOLD_INGOT,
-                Text.literal("央行自有储蓄  " + Money.stored(books.treasuryExact("note"))).formatted(Formatting.GREEN),
-                List.of(Text.literal("央行可拨用的自有央行券").formatted(Formatting.DARK_GRAY),
-                        Text.literal("不含存款保管池或实物准备金").formatted(Formatting.DARK_GRAY)),
-                "noop", 1));
+        CentralDashboard dashboard = CentralDashboard.of(books);
+        if (dashboard != null) {
+            inventory.setStack(0, marker(Items.PAPER,
+                    Text.literal("M1 " + Money.stored(dashboard.publicM1()) + "  ·  负债 " + Money.stored(dashboard.liabilities())).formatted(Formatting.AQUA),
+                    List.of(Text.literal("流通 M1 不含央行自有储蓄"),
+                            Text.literal("总负债含央行自有储蓄和已抵押央行券")), "noop", 1));
+            inventory.setStack(2, marker(Items.DIAMOND,
+                    Text.literal("抵押可发 " + dashboard.collateralRoom()).formatted(Formatting.AQUA),
+                    List.of(Text.literal("可用准备金折合 " + dashboard.diamondEquivalentFree() + " 钻石")), "noop", 1));
+            inventory.setStack(6, marker(Items.WRITABLE_BOOK,
+                    Text.literal("政策信用剩余 " + dashboard.creditPolicyRoom()).formatted(Formatting.GOLD),
+                    List.of(Text.literal(dashboard.mode().name())), "noop", 1));
+            inventory.setStack(8, marker(Items.MAP,
+                    Text.literal("官方汇率 " + overviewQuote(dashboard.officialRate())).formatted(Formatting.GREEN),
+                    List.of(Text.literal("钻石 / 1 " + books.primaryVirtual().name())), "noop", 1));
+        }
         inventory.setStack(4, marker(Items.GOLD_BLOCK,
                 Text.literal("中央银行管理").formatted(Formatting.AQUA, Formatting.BOLD),
                 List.of(Text.literal("Central bank").formatted(Formatting.GRAY),
@@ -1112,7 +1126,8 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
                 lore.add(Text.literal("M1 " + CompactFormat.formatAggregate(books.centralM1Exact())).formatted(Formatting.WHITE));
                 lore.add(Text.literal("M2 " + CompactFormat.formatAggregate(books.centralM2())).formatted(Formatting.WHITE));
                 lore.add(Text.literal("央行自有储蓄 " + Money.stored(books.treasuryExact(def.id()))).formatted(Formatting.WHITE));
-                lore.add(Text.literal("按准备金尚可发行 " + books.backedRoom(def).toString()).formatted(Formatting.YELLOW));
+                lore.add(Text.literal("抵押可发 " + books.collateralRoom(def) + "  政策信用 " + books.creditPolicyRoom(def)));
+                lore.add(Text.literal("按政策可发 " + books.issuableRoom(def)).formatted(Formatting.YELLOW));
                 lore.add(Text.literal("Issuable amount is not part of M2").formatted(Formatting.DARK_GRAY));
             }
             String headline = def.kind() == CurrencyKind.COMMODITY
@@ -1231,6 +1246,69 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
         return rate == null ? "暂无牌价" : rate.stripTrailingZeros().toPlainString();
     }
 
+    private void centralAction(ServerPlayerEntity player, String action) {
+        String[] parts = action.split(":");
+        switch (parts[1]) {
+            case "confirm" -> CentralAdjustmentUi.confirm(player, parts[2]);
+            case "cancel" -> CentralAdjustmentUi.cancel(player, parts[2]);
+            case "preview" -> {
+                CentralChannel channel = CentralChannel.valueOf(parts[2]);
+                String input = channel == CentralChannel.FX_DEFEND_SELL
+                        ? CENTRAL_TARGETS[centralTarget] : CENTRAL_AMOUNTS[centralAmount];
+                CentralAdjustmentUi.preview(player, channel.name(), input, centralMetal);
+            }
+            default -> {
+                CentralAdjustmentUi.cancel(player, null);
+                switch (parts[1]) {
+                    case "amount" -> centralAmount = (centralAmount + 1) % CENTRAL_AMOUNTS.length;
+                    case "target" -> centralTarget = (centralTarget + 1) % CENTRAL_TARGETS.length;
+                    case "metal" -> centralMetal = "diamond".equals(centralMetal) ? "copper" : "diamond";
+                }
+            }
+        }
+    }
+
+    private void paintCentralChannels() {
+        inventory.setStack(28, marker(Items.PAPER, Text.literal("调整数量 " + CENTRAL_AMOUNTS[centralAmount]),
+                List.of(Text.literal("点击切换数量，再选择渠道预览")), "central:amount", 1));
+        inventory.setStack(29, marker(Items.COMPASS, Text.literal("目标汇率 " + CENTRAL_TARGETS[centralTarget]),
+                List.of(Text.literal("点击切换护盘目标（钻石/券）")), "central:target", 1));
+        boolean diamond = "diamond".equals(centralMetal);
+        inventory.setStack(30, marker(diamond ? Items.DIAMOND : Items.COPPER_INGOT,
+                Text.literal(diamond ? "调整钻石准备金" : "调整铜锭准备金"),
+                List.of(Text.literal("点击切换护盘实物")), "central:metal", 1));
+        for (CentralChannel channel : CentralChannel.values()) {
+            int slot = switch (channel) {
+                case FISCAL_INFRA -> 37;
+                case OMO_BUYBACK -> 38;
+                case FX_DEFEND_SELL -> 39;
+                case TAX_SURPLUS_BURN -> 42;
+            };
+            var icon = switch (channel) {
+                case FISCAL_INFRA -> Items.GOLD_INGOT;
+                case OMO_BUYBACK -> Items.EMERALD;
+                case FX_DEFEND_SELL -> Items.SHIELD;
+                case TAX_SURPLUS_BURN -> Items.FLINT;
+            };
+            String input = channel == CentralChannel.FX_DEFEND_SELL
+                    ? CENTRAL_TARGETS[centralTarget] + " " + centralMetal : CENTRAL_AMOUNTS[centralAmount];
+            inventory.setStack(slot, marker(icon, Text.literal("预览 · " + channel.label()).formatted(Formatting.AQUA),
+                    List.of(Text.literal("自定义输入可用聊天命令"), Text.literal("/bank central preview " + channel.name() + " " + input)),
+                    "central:preview:" + channel.name(), 1));
+        }
+        var pending = CentralAdjustmentUi.current(owner);
+        if (pending == null) return;
+        boolean expired = pending.expired(System.currentTimeMillis());
+        boolean allowed = pending.preview().allowed() && !expired;
+        List<Text> lore = BankPhrases.centralPreview(pending.preview()).stream().map(line -> BankTalk.text(owner, line)).toList();
+        inventory.setStack(33, marker(allowed ? Items.LIME_DYE : Items.GRAY_DYE,
+                Text.literal(expired ? "预览已过期" : allowed ? "确认调整 · 60 秒内有效" : "无法执行").formatted(
+                        allowed ? Formatting.GREEN : Formatting.RED), lore,
+                allowed ? "central:confirm:" + pending.token() : "noop", 1));
+        inventory.setStack(34, marker(Items.RED_DYE, Text.literal("取消预览"), List.of(),
+                "central:cancel:" + pending.token(), 1));
+    }
+
     private void paintCentralIssuance(BankBooks books) {
         List<CurrencyDef> currencies = new ArrayList<>(books.currencies());
         if (currencies.isEmpty()) {
@@ -1241,28 +1319,25 @@ public final class BankScreenHandler extends GenericContainerScreenHandler {
                 Text.literal("货币发行 " + note.name()).formatted(color(note)),
                 List.of(Text.literal("Central issuance").formatted(Formatting.GRAY),
                         Text.literal("点击切换货币").formatted(Formatting.DARK_GRAY),
-                        Text.literal("剩余货币发行额度 " + CompactFormat.format(books.backedRoom(note))).formatted(Formatting.WHITE)),
+                        Text.literal("抵押可发 " + books.collateralRoom(note) + "  政策信用 " + books.creditPolicyRoom(note)),
+                        Text.literal("按政策可发 " + books.issuableRoom(note)).formatted(Formatting.WHITE)),
                 "ad:cur", 1));
-        inventory.setStack(37, marker(Items.GOLD_NUGGET,
-                Text.literal("无发行准备金的货币发行 +1,000").formatted(Formatting.RED),
-                List.of(Text.literal("Without reserves +1,000").formatted(Formatting.GRAY)),
-                "ad:unbacked:1000", 1));
-        inventory.setStack(38, marker(Items.GOLD_INGOT,
-                Text.literal("无发行准备金的货币发行 +100万").formatted(Formatting.RED),
-                List.of(Text.literal("Without reserves +1,000,000").formatted(Formatting.GRAY)),
-                "ad:unbacked:1000000", 1));
-        inventory.setStack(39, marker(Items.GOLD_BLOCK,
-                Text.literal("无发行准备金的货币发行 +1亿").formatted(Formatting.DARK_RED),
-                List.of(Text.literal("Without reserves +100,000,000").formatted(Formatting.GRAY)),
-                "ad:unbacked:100000000", 1));
+        if (note == books.primaryVirtual()) {
+            paintCentralChannels();
+        } else {
+            // Non-central virtual currencies have no central adjustment channels.
+            for (int i = 0; i < 3; i++) {
+                String amount = CENTRAL_AMOUNTS[i];
+                inventory.setStack(37 + i, marker(Items.GOLD_INGOT, Text.literal("无抵押发行 +" + amount),
+                        List.of(), "ad:unbacked:" + amount, 1));
+            }
+            inventory.setStack(42, marker(Items.FLINT, Text.literal("注销 1,000"), List.of(), "ad:retire:1000", 1));
+        }
         inventory.setStack(41, marker(Items.DIAMOND,
-                Text.literal("按发行准备金足额货币发行").formatted(Formatting.AQUA),
-                List.of(Text.literal("Issue up to the reserve cap").formatted(Formatting.GRAY)),
+                Text.literal("按政策全额发行 " + books.issuableRoom(note)).formatted(Formatting.AQUA),
+                List.of(Text.literal("点击立即发行至上限").formatted(Formatting.YELLOW),
+                        Text.literal("抵押可发 " + books.collateralRoom(note) + "  政策信用 " + books.creditPolicyRoom(note))),
                 "ad:backed", 1));
-        inventory.setStack(42, marker(Items.FLINT,
-                Text.literal("注销央行券 1,000").formatted(Formatting.DARK_GREEN),
-                List.of(Text.literal("Retire 1,000 from your balance").formatted(Formatting.GRAY)),
-                "ad:retire:1000", 1));
         inventory.setStack(43, marker(books.frozen() ? Items.RED_DYE : Items.LIME_DYE,
                 Text.literal(books.frozen() ? "央行券兑付已暂停" : "央行券兑付正常").formatted(books.frozen() ? Formatting.RED : Formatting.GREEN),
                 List.of(Text.literal(books.frozen() ? "Redemption suspended" : "Redemption available").formatted(Formatting.GRAY),

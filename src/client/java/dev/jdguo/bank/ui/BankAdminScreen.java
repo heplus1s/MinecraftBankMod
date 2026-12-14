@@ -1,6 +1,7 @@
 package dev.jdguo.bank.ui;
 
 import com.google.gson.JsonObject;
+import dev.jdguo.bank.ledger.CentralChannel;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.tooltip.Tooltip;
@@ -25,8 +26,7 @@ public final class BankAdminScreen extends Screen {
     private boolean recallFunding;
     private final List<String> lines = new ArrayList<>();
     private int textTop;
-    private String adjustmentMode = "quantity";
-    private String adjustmentDirection = "increase";
+    private CentralChannel channel = CentralChannel.FISCAL_INFRA;
     private String reserveCurrency = "diamond";
     private int inputY = 86;
     private String inputLabel;
@@ -35,6 +35,14 @@ public final class BankAdminScreen extends Screen {
     public BankAdminScreen(JsonObject data) {
         super(Text.literal(BankChrome.MANAGEMENT));
         this.data = data == null ? new JsonObject() : data;
+        // A command preview can be opened in the graphical menu without requoting.
+        JsonObject q = this.data.getAsJsonObject("centralAdjustmentPreview");
+        if (q != null && q.has("channel") && q.get("allowed").getAsBoolean()) {
+            channel = CentralChannel.valueOf(value(q, "channel"));
+            if (channel == CentralChannel.FX_DEFEND_SELL) reserveCurrency = value(q, "currency");
+            typed = value(q, q.has("target") ? "target" : "amount");
+            page = 1;
+        }
     }
     void show(JsonObject next) {
         remember();
@@ -130,12 +138,11 @@ public final class BankAdminScreen extends Screen {
             lines.add(name() + "玩家存款保管池：" + centralField("vault"));
             lines.add(name() + "现有准备金：" + centralField("reserve"));
             lines.add("三个账户分开记账。注资明确扣除操作者本人储蓄；不会自动取用其他玩家资产。旧存档仅将已发行但未归属的央行券归入自有储蓄，不挪用保管池。");
-            lines.add("按目标汇率划转准备金：请进入“发行管理 → 按汇率调准备金”。仅使用央行自有储蓄，保持现行汇率公式。");
+            lines.add("在“发行管理”中选择“护盘调储备”，按目标汇率在准备金和央行自有储蓄间划转。");
             button("从本人储蓄注资", x, height - 30, (w - 4) / 2, () -> switchPage(6));
             button("自有储蓄取回", x + (w + 4) / 2, height - 30, (w - 4) / 2, () -> switchPage(7));
         } else if (page == 3) {
-            adjustmentMode = "quantity";
-            adjustmentDirection = "decrease";
+            channel = CentralChannel.TAX_SURPLUS_BURN;
             adjustmentPage(x, w);
         } else if (page == 4) {
             lines.add(BankBook.redemption(data));
@@ -311,9 +318,12 @@ public final class BankAdminScreen extends Screen {
         }
     }
 
-    private void changeAdjustment(String mode, String direction, String currency) {
+    private void changeAdjustment(CentralChannel next) {
         remember();
-        adjustmentMode = mode; adjustmentDirection = direction; reserveCurrency = currency;
+        page = 1;
+        if (channel == next && next == CentralChannel.FX_DEFEND_SELL)
+            reserveCurrency = "diamond".equals(reserveCurrency) ? "copper" : "diamond";
+        channel = next;
         scroll = 0;
         data.remove("centralAdjustmentPreview");
         BankUiClient.send("admin-adjust-cancel");
@@ -325,75 +335,77 @@ public final class BankAdminScreen extends Screen {
     }
     private void adjustmentPage(int x, int w) {
         int half = (w - 4) / 2;
-        if (page != 3) {
-            button(("quantity".equals(adjustmentMode) ? "▶ " : "") + "货币数量增减", x, 60, half,
-                    () -> changeAdjustment("quantity", adjustmentDirection, reserveCurrency));
-            button(("reserve".equals(adjustmentMode) ? "▶ " : "") + "按汇率调准备金", x + half + 4, 60, half,
-                    () -> changeAdjustment("reserve", adjustmentDirection, reserveCurrency));
+        boolean reserve = channel == CentralChannel.FX_DEFEND_SELL;
+        String metal = "diamond".equals(reserveCurrency) ? "钻石" : "铜锭";
+        int index = 0;
+        for (CentralChannel choice : CentralChannel.values()) {
+            String label = (choice == channel ? "▶ " : "") + choice.label();
+            if (choice == CentralChannel.FX_DEFEND_SELL) label += " · " + metal;
+            button(label, x + (index % 2) * (half + 4), 58 + (index / 2) * 24, half, () -> changeAdjustment(choice));
+            index++;
         }
-        boolean quantity = "quantity".equals(adjustmentMode);
-        if (quantity) {
-            button(("increase".equals(adjustmentDirection) ? "▶ " : "") + "增加货币", x, 84, half,
-                    () -> { if (page == 3) page = 1; changeAdjustment("quantity", "increase", reserveCurrency); });
-            button(("decrease".equals(adjustmentDirection) ? "▶ " : "") + "减少货币", x + half + 4, 84, half,
-                    () -> changeAdjustment("quantity", "decrease", reserveCurrency));
-        } else {
-            button(("diamond".equals(reserveCurrency) ? "▶ " : "") + "调整钻石准备金", x, 84, half,
-                    () -> changeAdjustment("reserve", adjustmentDirection, "diamond"));
-            button(("copper".equals(reserveCurrency) ? "▶ " : "") + "调整铜锭准备金", x + half + 4, 84, half,
-                    () -> changeAdjustment("reserve", adjustmentDirection, "copper"));
-        }
-        inputY = 130;
-        input(quantity ? "调整数量（" + centralName() + "，整数）" : "目标汇率（钻石 / 1 " + centralName() + "）", x, w);
+        inputY = 122;
+        input(reserve ? "目标汇率（钻石/券），再点护盘切换实物" : "调整数量（" + centralName() + "，整数）", x, w);
         button("计算调整预览", x + w - 112, inputY, 112, () -> {
             remember();
-            BankUiClient.send("admin-adjust-preview " + adjustmentMode + " "
-                    + (quantity ? adjustmentDirection : reserveCurrency) + " " + typed);
-        });
-        textTop = 162;
-        lines.add("当前：" + BankBook.redemption(data));
-        lines.add(BankRates.bankNoteQuote(data));
-        for (var row : BankSnapshot.central(data)) {
-            if ("note".equals(row.id())) {
-                lines.add("发行总额（含抵押）：" + row.liability());
-                if (row.pledgedNotes() != null) lines.add("抵押锁定：" + row.pledgedNotes() + "；流通 M1：" + row.publicM1());
-                lines.add("央行自有央行券（可拨款/回收）：" + row.treasury());
+            scroll = 0;
+            String request = channel.name() + " " + typed + (reserve ? " " + reserveCurrency : "");
+            if (!data.has("centralDashboard")) {
+                // A 1.0.33 server understands the original quantity/reserve packets.
+                request = (reserve ? "reserve " + reserveCurrency
+                        : "quantity " + (channel == CentralChannel.FISCAL_INFRA ? "increase" : "decrease")) + " " + typed;
             }
-            if ("diamond".equals(row.id()) || "copper".equals(row.id()))
-                lines.add(row.name() + "准备金：" + row.reserve() + "；央行自有储蓄：" + row.treasury());
-        }
-        lines.add(quantity ? "增发央行券进入央行自有储蓄，可用于商店及地产拨款；减少仅从央行自有储蓄回收，不扣玩家或系统账户余额。"
-                : "发行数量不变，只在央行自有储蓄与准备金间划转，不动玩家存款。实物按整数划转，实际汇率以预览为准。");
-        JsonObject q = data.has("centralAdjustmentPreview") ? data.getAsJsonObject("centralAdjustmentPreview") : null;
-        if (q == null) return;
+            BankUiClient.send("admin-adjust-preview " + request);
+        });
+        textTop = 150;
+        JsonObject q = data.getAsJsonObject("centralAdjustmentPreview");
         String rejection = BankAdjustmentView.rejection(q);
-        if (rejection != null) {
-            lines.add(rejection);
+        if (rejection != null) lines.add(rejection);
+        if (q == null || rejection != null) {
+            JsonObject d = data.getAsJsonObject("centralDashboard");
+            if (d != null) {
+                lines.add("央行券负债 " + value(d, "liabilities") + "  ·  流通 M1 " + value(d, "publicM1"));
+                lines.add("可用准备金折钻 " + value(d, "diamondEquivalentFree") + "  ·  抵押可发 " + value(d, "collateralRoom"));
+                lines.add("政策信用剩余 " + value(d, "creditPolicyRoom") + "  ·  " + value(d, "mode"));
+                lines.add("官方汇率 " + value(d, "officialRate") + " 钻石 / " + centralName());
+            } else lines.add(BankRates.bankNoteQuote(data));
+            lines.add("央行自有央行券 " + BankOverview.field(data, "note", "treasury"));
+            if (reserve) {
+                lines.add(metal + "准备金 " + BankOverview.field(data, reserveCurrency, "reserve"));
+                lines.add("央行自有" + metal + " " + BankOverview.field(data, reserveCurrency, "treasury"));
+            }
             return;
         }
-        if (!adjustmentMode.equals(value(q, "mode"))) return;
-        lines.add("调整预览：" + value(q, "reason"));
-        lines.add("汇率：" + value(q, "rateBefore") + " → " + value(q, "rateAfter") + " 钻石 / " + centralName());
-        lines.add("发行总额：" + value(q, "liabilitiesBefore") + " → " + value(q, "liabilitiesAfter"));
-        if (quantity) lines.add("央行自有央行券：" + value(q, "treasuryBefore") + " → " + value(q, "treasuryAfter"));
-        if (!quantity) {
-            String unit = "diamond".equals(reserveCurrency) ? "钻石" : "铜锭";
-            lines.add(unit + "准备金：" + value(q, "reserveBefore") + " → " + value(q, "reserveAfter"));
-            lines.add(unit + "央行自有储蓄：" + value(q, "treasuryBefore") + " → " + value(q, "treasuryAfter"));
+        if (q.has("channel") && !channel.name().equals(value(q, "channel"))) return;
+        if (!(reserve ? "reserve" : "quantity").equals(value(q, "mode"))) return;
+        lines.add(channel.label() + "  " + ("increase".equals(value(q, "direction")) ? "+" : "−")
+                + value(q, "amount") + " " + (reserve ? metal : centralName()));
+        lines.add("官方汇率 " + value(q, "rateBefore") + " → " + value(q, "rateAfter") + " 钻石 / " + centralName());
+        lines.add("央行券负债 " + value(q, "liabilitiesBefore") + " → " + value(q, "liabilitiesAfter"));
+        if (q.has("before") && q.has("after")) {
+            var before = q.getAsJsonObject("before");
+            var after = q.getAsJsonObject("after");
+            lines.add("流通 M1 " + value(before, "publicM1") + " → " + value(after, "publicM1"));
+            lines.add("可用准备金折钻 " + value(before, "diamondEquivalentFree") + " → " + value(after, "diamondEquivalentFree"));
+            lines.add("抵押可发 " + value(before, "collateralRoom") + " → " + value(after, "collateralRoom"));
+            lines.add("政策信用 " + value(before, "creditPolicyRoom") + " → " + value(after, "creditPolicyRoom")
+                    + "  ·  " + value(before, "mode"));
         }
-        lines.add("预览有效 60 秒；账本变化或修改输入后需重新计算。");
-        if (q.has("allowed") && q.get("allowed").getAsBoolean()) {
-            String token = BankSnapshot.text(q, "token");
-            button("确认此次调整", x, height - 30, w, () -> {
-                if (token == null || token.isBlank()) return;
-                confirmation.active = false;
-                BankUiClient.send("admin-adjust-confirm " + token);
-            });
-            String expected = value(q, quantity ? "amount" : "target");
-            var a = BankRates.parse(typed); var b = BankRates.parse(expected);
-            confirmation.active = token != null && !token.isBlank() && a != null && b != null && a.compareTo(b) == 0
-                    && (quantity ? adjustmentDirection.equals(value(q, "direction")) : reserveCurrency.equals(value(q, "currency")));
-        }
+        if (reserve) lines.add(metal + "准备金 " + value(q, "reserveBefore") + " → " + value(q, "reserveAfter"));
+        lines.add("央行自有" + (reserve ? metal : centralName()) + " " + value(q, "treasuryBefore") + " → " + value(q, "treasuryAfter"));
+        lines.add(value(q, "reason"));
+        lines.add("预览有效 60 秒。账本变化或修改输入后需重新计算。");
+        String token = BankSnapshot.text(q, "token");
+        button("取消", x, height - 30, half, () -> BankUiClient.send("admin-adjust-cancel"));
+        button("确认此次调整", x + half + 4, height - 30, half, () -> {
+            confirmation.active = false;
+            BankUiClient.send("admin-adjust-confirm " + token);
+        });
+        var a = BankRates.parse(typed);
+        var b = BankRates.parse(value(q, reserve ? "target" : "amount"));
+        String direction = channel == CentralChannel.FISCAL_INFRA ? "increase" : "decrease";
+        confirmation.active = token != null && !token.isBlank() && a != null && b != null && a.compareTo(b) == 0
+                && (reserve ? reserveCurrency.equals(value(q, "currency")) : direction.equals(value(q, "direction")));
     }
     @Override public void resize(net.minecraft.client.MinecraftClient client, int width, int height) {
         remember(); super.resize(client, width, height);

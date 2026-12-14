@@ -38,6 +38,12 @@ public final class BankTalk {
                 new ClickEvent(ClickEvent.Action.SUGGEST_COMMAND, command)));
     }
 
+    /** Only for server-generated actions carrying a one-use confirmation token. */
+    public static Text run(ServerPlayerEntity player, Spoken spoken, String command) {
+        return text(player, spoken).copy().styled(style -> style.withClickEvent(
+                new ClickEvent(ClickEvent.Action.RUN_COMMAND, command)));
+    }
+
     public static Formatting formatting(Tone tone) {
         return switch (tone) {
             case GOLD -> Formatting.GOLD;

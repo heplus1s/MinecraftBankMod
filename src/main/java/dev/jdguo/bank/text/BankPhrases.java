@@ -2,6 +2,8 @@ package dev.jdguo.bank.text;
 
 import dev.jdguo.bank.currency.CurrencyDef;
 import dev.jdguo.bank.ledger.BankBooks;
+import dev.jdguo.bank.ledger.CentralAdjustment;
+import dev.jdguo.bank.currency.IssuanceBackingMode;
 import dev.jdguo.bank.market.PersonalMarket;
 import dev.jdguo.bank.market.PersonalNote;
 import dev.jdguo.bank.market.RegimePreview;
@@ -154,6 +156,8 @@ public final class BankPhrases {
             case "manual_issue" -> line(Tone.RED, "央行券只能由管理员发行或注销，不能用兑换增加。", "Bank notes change only when an operator issues or retires them.");
             case "insufficient_deposits" -> line(Tone.RED, "中央银行存款不足，这次已全部拒绝，不会凭空增加准备金。", "Central-bank deposits are short, so nothing was posted.");
             case "not_issuable" -> line(Tone.RED, "这种货币不能这样发行。", "This currency can't be issued that way.");
+            case "over_collateral" -> line(Tone.RED, "抵押发行额度不足，整笔未发行。", "Insufficient collateral. No notes issued.");
+            case "over_policy" -> line(Tone.RED, "政策信用额度不足，整笔未发行。", "Credit ceiling exceeded. No notes issued.");
             case "over_cap" -> line(Tone.RED, "尚可按准备金发行的额度不足，这次已全部拒绝。", "Reserve-backed room is short, so the whole issue was refused.");
             case "hold_bill" -> line(Tone.RED, "请把一张汇票拿在手上。", "Hold one bill in your main hand.");
             case "invalid_check" -> line(Tone.RED, "认不出这张票据。", "Unrecognized bill.");
@@ -211,6 +215,46 @@ public final class BankPhrases {
         return line(Tone.RED, label + "办不到。", "That reserve transfer did not post.");
     }
 
+    private static String centralRate(BigDecimal rate) {
+        return rate == null ? "—" : Money.stored(rate);
+    }
+
+    /** Chat and chest both show the server's exact consequences, including a lost quote. */
+    public static List<Spoken> centralPreview(CentralAdjustment q) {
+        if (!q.allowed()) return List.of(new Spoken(q.reason(), q.reason(), Tone.RED));
+        var before = q.before();
+        var after = q.after();
+        String action = ("increase".equals(q.direction()) ? "+" : "−") + q.amount() + " " + q.currency();
+        String liabilities = Money.stored(before.liabilities()) + " → " + Money.stored(after.liabilities());
+        String m1 = Money.stored(before.publicM1()) + " → " + Money.stored(after.publicM1());
+        String free = before.diamondEquivalentFree() + " → " + after.diamondEquivalentFree();
+        String collateral = before.collateralRoom() + " → " + after.collateralRoom();
+        String credit = before.creditPolicyRoom() + " → " + after.creditPolicyRoom();
+        String rate = centralRate(q.rateBefore()) + " → " + centralRate(q.rateAfter());
+        String treasury = Money.stored(q.treasuryBefore()) + " → " + Money.stored(q.treasuryAfter());
+        List<Spoken> lines = new ArrayList<>();
+        lines.add(new Spoken(q.channel().label() + "  " + action, q.channel().name() + "  " + action, Tone.GOLD));
+        lines.add(new Spoken("央行券负债 " + liabilities, "Note liabilities " + liabilities, Tone.AQUA));
+        lines.add(new Spoken("流通 M1 " + m1, "Public M1 " + m1, Tone.GRAY));
+        lines.add(new Spoken("可用准备金（折钻） " + free, "Free reserves (diamonds) " + free, Tone.GRAY));
+        lines.add(new Spoken("抵押可发 " + collateral, "Collateral room " + collateral, Tone.AQUA));
+        lines.add(new Spoken("政策信用 " + credit + "  " + before.mode(), "Credit room " + credit + "  " + before.mode(), Tone.AQUA));
+        lines.add(new Spoken("官方汇率（钻石/券） " + rate, "Diamonds per note " + rate, Tone.AQUA));
+        lines.add(new Spoken("央行自有储蓄 " + treasury + " " + q.currency(), "Treasury " + treasury + " " + q.currency(), Tone.GRAY));
+        if (q.target() != null) {
+            String transfer = Money.stored(q.reserveBefore()) + " → " + Money.stored(q.reserveAfter()) + " " + q.currency();
+            lines.add(new Spoken("实物准备金 " + transfer, "Reserves " + transfer, Tone.GRAY));
+        }
+        String en = switch (q.channel()) {
+            case FISCAL_INFRA -> "New unbacked notes enter the treasury.";
+            case TAX_SURPLUS_BURN -> "Only treasury notes are retired.";
+            case OMO_BUYBACK -> "Treasury retirement only. No counterparty trade.";
+            case FX_DEFEND_SELL -> "Whole-item reserve transfer. Note supply stays unchanged.";
+        };
+        lines.add(new Spoken(q.reason(), en, Tone.GRAY));
+        return lines;
+    }
+
     public static Spoken backedOverRoom(BankBooks books, String currency, BigInteger requested, BigInteger room) {
         String name = nameZh(books, currency);
         String ask = CompactFormat.format(requested);
@@ -228,7 +272,9 @@ public final class BankPhrases {
         String enName = shortEn(books, currency);
         return switch (mode) {
             case "unbacked" -> line(Tone.GREEN, "无准备金发行 " + zhName + " ×" + n + tail, "Issued " + enName + " ×" + n + " without reserves" + tail);
-            case "backed" -> line(Tone.GREEN, "按准备金发行 " + zhName + " ×" + n + tail, "Issued reserve-backed " + enName + " ×" + n + tail);
+            case "backed" -> books.effectiveMode(books.currency(currency)) != IssuanceBackingMode.FULL_RESERVE
+                    ? line(Tone.GREEN, "按政策发行 " + zhName + " ×" + n, "Issued " + enName + " ×" + n + " under current policy")
+                    : line(Tone.GREEN, "按准备金发行 " + zhName + " ×" + n + tail, "Issued reserve-backed " + enName + " ×" + n + tail);
             case "retire" -> line(Tone.GREEN, "注销 " + zhName + " ×" + n + tail, "Retired " + enName + " ×" + n + tail);
             default -> line(Tone.GREEN, "已处理 " + zhName + " ×" + n + tail, "Updated " + enName + " ×" + n + tail);
         };
@@ -305,7 +351,7 @@ public final class BankPhrases {
                             + "  M1 " + CompactFormat.formatAggregate(books.centralM1Exact())
                             + "  M2 " + CompactFormat.formatAggregate(books.centralM2())
                             + "  储蓄总池 " + CompactFormat.format(books.savingsPool(def.id()))
-                            + "  尚可发行 " + CompactFormat.format(books.backedRoom(def));
+                            + "  尚可发行 " + CompactFormat.format(books.issuableRoom(def));
             String bookEn = def.kind() == dev.jdguo.bank.currency.CurrencyKind.COMMODITY
                     ? "  issuance " + CompactFormat.format(supply.reserve())
                             + "  vault " + CompactFormat.format(supply.depositVault())
@@ -314,7 +360,7 @@ public final class BankPhrases {
                             + "  M1 " + CompactFormat.formatAggregate(books.centralM1Exact())
                             + "  M2 " + CompactFormat.formatAggregate(books.centralM2())
                             + "  savings pool " + CompactFormat.format(books.savingsPool(def.id()))
-                            + "  issuable " + CompactFormat.format(books.backedRoom(def));
+                            + "  issuable " + CompactFormat.format(books.issuableRoom(def));
             lines.add(line(Tone.GRAY,
                     nameZh(books, def.id())
                             + bookZh

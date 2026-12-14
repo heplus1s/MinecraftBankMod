@@ -41,7 +41,7 @@ public final class BankUiNetwork {
                 if (online == null) continue;
                 // Permission changes need no ledger checkpoint; revoke idle sessions too.
                 Session active = session(online);
-                if (active == null || active.lastCheckpoint == checkpoint) continue;
+                if (active == null || active.centralOnly || active.lastCheckpoint == checkpoint) continue;
                 if (wantsUi(online)) sync(online);
             }
         });
@@ -90,13 +90,15 @@ public final class BankUiNetwork {
 
     public static void open(ServerPlayerEntity player, String outlet, boolean admin) {
         dev.jdguo.bank.instruments.NotePaper.refreshPersonalLabel(player.getMainHandStack(), BankRuntime.books());
-        sessions.put(player.getUuid(), new Session(outlet, admin && player.hasPermissionLevel(2)));
+        Session next = new Session(outlet, admin && player.hasPermissionLevel(2));
+        Session old = sessions.put(player.getUuid(), next);
+        if (next.admin && old != null && old.admin) next.adjustment = old.adjustment;
         sync(player);
     }
 
     public static void sync(ServerPlayerEntity player) {
         Session session = session(player);
-        if (session == null || !ServerPlayNetworking.canSend(player, SYNC)) {
+        if (session == null || session.centralOnly || !ServerPlayNetworking.canSend(player, SYNC)) {
             return;
         }
         BankBooks books = BankRuntime.books();
@@ -179,7 +181,11 @@ public final class BankUiNetwork {
     private static void fallbackToChest(ServerPlayerEntity player, Session session) {
         chestFallback.add(player.getUuid());
         versions.remove(player.getUuid());
-        sessions.remove(player.getUuid());
+        if (session.admin && session.adjustment != null) {
+            session.centralOnly = true;
+        } else {
+            sessions.remove(player.getUuid());
+        }
         BankRuntime.LOGGER.warn("Using vanilla bank menu for {}: UI snapshot exceeds negotiated transport limit", player.getUuid());
         player.sendMessage(net.minecraft.text.Text.literal("银行数据超出当前图形界面传输容量，已切换箱子界面；更新客户端后可重新连接。"), false);
         dev.jdguo.bank.gui.BankMenus.openChest(player, session.outlet, session.admin,
@@ -191,6 +197,7 @@ public final class BankUiNetwork {
         Session active = sessions.get(player.getUuid());
         if (active != null && !BankUiAccess.sessionAllowed(active.admin, player.hasPermissionLevel(2))) {
             sessions.remove(player.getUuid());
+            if (active.centralOnly) return null;
             String reason = "银行管理权限已撤销，请重新打开普通银行界面。";
             if (ServerPlayNetworking.canSend(player, CLOSE)) {
                 PacketByteBuf buf = PacketByteBufs.create();
@@ -204,6 +211,19 @@ public final class BankUiNetwork {
             return null;
         }
         return active;
+    }
+
+    /** Chat and vanilla menus need a session even without the optional network client.
+     * Never elevate a customer session or grant unrelated packet actions to a chat session. */
+    static Session centralSession(ServerPlayerEntity player, boolean create) {
+        Session active = session(player);
+        if (!player.hasPermissionLevel(2)) return null;
+        if (active == null && create) {
+            active = new Session("管理", true);
+            active.centralOnly = true;
+            sessions.put(player.getUuid(), active);
+        }
+        return active != null && active.admin ? active : null;
     }
 
     /** Optional receipt in the existing snapshot for an already authorized UI session. */
@@ -223,9 +243,8 @@ public final class BankUiNetwork {
         final boolean admin;
         String page = "savings";
         boolean confirm;
-        dev.jdguo.bank.ledger.CentralAdjustment centralAdjustment;
-        long centralAdjustmentExpires;
-        String centralAdjustmentToken = "";
+        boolean centralOnly;
+        CentralAdjustmentUi.Pending adjustment;
         dev.jdguo.bank.ledger.CentralIssuePlan centralIssuePlan;
         long centralIssueExpires;
         dev.jdguo.bank.ledger.PersonalQuantityPlan personalQuantityPlan;

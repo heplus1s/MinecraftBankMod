@@ -1,6 +1,7 @@
 package dev.jdguo.bank.net;
 
 import dev.jdguo.bank.api.MarketSettlement;
+import dev.jdguo.bank.currency.IssuanceBackingMode;
 import dev.jdguo.bank.instruments.CheckItems;
 import dev.jdguo.bank.instruments.NotePaper;
 import dev.jdguo.bank.instruments.PaperTake;
@@ -45,7 +46,7 @@ public final class BankUiService {
 
     public static void handle(ServerPlayerEntity player, String raw) {
         BankUiNetwork.Session session = BankUiNetwork.session(player);
-        if (session == null || raw == null || raw.isBlank() || raw.length() > 200) {
+        if (session == null || session.centralOnly || raw == null || raw.isBlank() || raw.length() > 200) {
             return;
         }
         if (!session.admin && !near(player, session.outlet)) {
@@ -849,11 +850,7 @@ public final class BankUiService {
         tell(player, BankPhrases.freeze(books.frozen()));
     }
 
-    /**
-     * {@code admin-backed <currency>} issues the whole remaining reserve room, the same posting as the
-     * chest button {@code ad:backed}. {@code admin-backed <currency> <amount>} issues that amount
-     * through {@link BankBooks#creditBacked}.
-     */
+    /** Explicit amount or all remaining policy room, as on the vanilla management page. */
     private static void adminBacked(ServerPlayerEntity player, BankBooks books, BankUiNetwork.Session session, String[] parts) {
         if (!session.admin || !player.hasPermissionLevel(2) || parts.length < 2) {
             tell(player, BankPhrases.failure(BankPhrases.Kind.GENERIC, "denied", null, null));
@@ -870,23 +867,24 @@ public final class BankUiService {
                 return;
             }
         } else {
-            amount = books.backedRoom(books.currency(parts[1]));
+            amount = books.issuableRoom(books.currency(parts[1]));
             if (amount.signum() <= 0) {
-                tell(player, BankPhrases.failure(BankPhrases.Kind.CREDIT_BACKED, "over_cap", parts[1], null));
+                String code = books.effectiveMode(books.currency(parts[1])) == IssuanceBackingMode.FULL_RESERVE
+                        ? "over_cap" : "over_policy";
+                tell(player, BankPhrases.failure(BankPhrases.Kind.CREDIT_BACKED, code, parts[1], null));
                 return;
             }
         }
-        TxResult result = books.creditBacked(player.getUuid(), parts[1], amount);
+        TxResult result = BankRuntime.transact(book -> book.creditByPolicy(player.getUuid(), parts[1], amount));
         if (!result.success()) {
-            if ("over_cap".equals(result.code())) {
+            if ("over_collateral".equals(result.code())) {
                 tell(player, BankPhrases.backedOverRoom(books, parts[1], amount, books.backedRoom(books.currency(parts[1]))));
             } else {
                 tell(player, BankPhrases.failure(BankPhrases.Kind.CREDIT_BACKED, result.code(), parts[1], null));
             }
             return;
         }
-        BankRuntime.save();
-        tell(player, BankPhrases.credit(books, "backed", parts[1], result.amount(), player.getName().getString()));
+        tell(player, BankPhrases.credit(BankRuntime.books(), "backed", parts[1], result.amount(), player.getName().getString()));
     }
 
     private static void reserveTransfer(ServerPlayerEntity player, BankBooks books, BankUiNetwork.Session session,
@@ -902,13 +900,12 @@ public final class BankUiService {
             tell(player, BankPhrases.amountProblem(error.getMessage()));
             return;
         }
-        TxResult result = books.transferReserve(parts[1], amount, fromDeposits);
+        TxResult result = BankRuntime.transact(book -> book.transferReserve(parts[1], amount, fromDeposits));
         if (!result.success()) {
             tell(player, BankPhrases.reserveTransfer(fromDeposits, parts[1], result.code(), amount, books));
             return;
         }
-        BankRuntime.save();
-        tell(player, BankPhrases.reserveTransfer(fromDeposits, parts[1], "ok", amount, books));
+        tell(player, BankPhrases.reserveTransfer(fromDeposits, parts[1], "ok", amount, BankRuntime.books()));
     }
 
     private static void adminCredit(ServerPlayerEntity player, BankBooks books, BankUiNetwork.Session session, String[] parts, boolean retire) {
@@ -920,15 +917,14 @@ public final class BankUiService {
         if (amount == null) {
             return;
         }
-        TxResult result = retire
-                ? books.retire(player.getUuid(), parts[1], amount)
-                : books.creditUnbacked(player.getUuid(), parts[1], amount);
+        TxResult result = BankRuntime.transact(book -> retire
+                ? book.retire(player.getUuid(), parts[1], amount)
+                : book.creditUnbacked(player.getUuid(), parts[1], amount));
         if (!result.success()) {
             tell(player, BankPhrases.failure(retire ? BankPhrases.Kind.RETIRE : BankPhrases.Kind.CREDIT_UNBACKED, result.code(), parts[1], null));
             return;
         }
-        BankRuntime.save();
-        tell(player, BankPhrases.credit(books, retire ? "retire" : "unbacked", parts[1], result.amount(), player.getName().getString()));
+        tell(player, BankPhrases.credit(BankRuntime.books(), retire ? "retire" : "unbacked", parts[1], result.amount(), player.getName().getString()));
     }
 
     private static BigInteger amount(ServerPlayerEntity player, String raw, BankBooks books, String currency) {

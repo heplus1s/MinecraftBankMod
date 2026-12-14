@@ -20,7 +20,10 @@ final class CentralPolicyUi {
         }
         if ("admin-policy-preview".equals(parts[0])) {
             session.centralIssuePlan = null;
-            if (parts.length != 2) return;
+            if (parts.length != 2 || !parts[1].matches("[0-9]{1,26}(\\.[0-9]{1,4})?")) {
+                player.sendMessage(Text.literal("目标汇率必须为正数，最多四位小数"), false);
+                return;
+            }
             try {
                 session.centralIssuePlan = BankRuntime.books().previewCentralIssue(Money.parse(parts[1]));
                 session.centralIssueExpires = System.currentTimeMillis() + 60_000L;
@@ -31,7 +34,7 @@ final class CentralPolicyUi {
         }
         CentralIssuePlan plan = session.centralIssuePlan;
         session.centralIssuePlan = null; // Consume before executing, including failures/replayed packets.
-        if (plan == null || System.currentTimeMillis() > session.centralIssueExpires) {
+        if (plan == null || System.currentTimeMillis() >= session.centralIssueExpires) {
             player.sendMessage(Text.literal("预览已失效，请重新预览"), false);
             return;
         }
@@ -43,7 +46,7 @@ final class CentralPolicyUi {
         if (!session.admin || session.centralIssuePlan == null) return;
         CentralIssuePlan plan = session.centralIssuePlan;
         JsonObject preview = new JsonObject();
-        preview.addProperty("allowed", plan.allowed() && System.currentTimeMillis() <= session.centralIssueExpires);
+        preview.addProperty("allowed", plan.allowed() && System.currentTimeMillis() < session.centralIssueExpires);
         preview.addProperty("reason", plan.reason());
         preview.addProperty("amount", plan.amount().toString());
         if (plan.target() != null) preview.addProperty("target", plan.target().toPlainString());

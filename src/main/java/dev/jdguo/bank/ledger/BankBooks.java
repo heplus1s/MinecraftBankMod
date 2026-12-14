@@ -11,6 +11,7 @@ import dev.jdguo.bank.credit.CreditDesk;
 import dev.jdguo.bank.currency.BankConfig;
 import dev.jdguo.bank.currency.CurrencyDef;
 import dev.jdguo.bank.currency.CurrencyKind;
+import dev.jdguo.bank.currency.IssuanceBackingMode;
 import dev.jdguo.bank.fx.FxMath;
 import dev.jdguo.bank.instruments.CheckBook;
 import dev.jdguo.bank.instruments.CheckRecord;
@@ -551,6 +552,9 @@ public final class BankBooks {
     private BigDecimal clampMin;
     private BigDecimal clampMax;
     private boolean frozen;
+    private BigInteger creditPolicyCeiling = BigInteger.ZERO;
+    private CreditPolicyCeilingMode creditPolicyCeilingMode = CreditPolicyCeilingMode.UNBACKED_OUTSTANDING;
+    private IssuanceBackingMode liveIssuanceBackingMode;
     private boolean globalSidebar = true;
     private boolean globalBossbar = true;
     private boolean globalTab = true;
@@ -1148,43 +1152,42 @@ public final class BankBooks {
     }
 
     public TxResult creditUnbacked(UUID player, String currency, BigInteger amount) {
-        CurrencyDef def = need(currency);
-        if (def == null) {
-            return TxResult.fail("unknown_currency", "Unknown currency");
-        }
-        if (def.kind() != CurrencyKind.VIRTUAL || !def.issuable()) {
-            return TxResult.fail("not_issuable", "This currency can't be issued as credit");
-        }
-        if (amount == null || amount.signum() <= 0) {
-            return TxResult.fail("bad_amount", "Invalid amount");
-        }
-        supply(currency).addLiability(amount);
-        if (centralNote(def)) {
-            treasury.put(currency, Money.of(treasuryExact(currency).add(new BigDecimal(amount))));
-            recomputeOfficialNoteQuote();
-        }
-        return TxResult.ok(amount, "Issued unbacked " + label(def) + " " + CompactFormat.format(amount));
+        return issueUnbacked(currency, Money.of(amount), true);
     }
 
-    /** Issues a four-decimal unbacked balance. A non-positive amount after rounding is refused. */
+    /** The legacy full-reserve administrator override remains independent of the policy ceiling. */
     public TxResult creditUnbacked(UUID player, String currency, BigDecimal amount) {
+        return issueUnbacked(currency, Money.of(amount), false);
+    }
+
+    private TxResult issueUnbacked(String currency, BigDecimal posted, boolean whole) {
         CurrencyDef def = need(currency);
-        if (def == null) {
-            return TxResult.fail("unknown_currency", "Unknown currency");
+        TxResult invalid = validateIssue(def, posted.signum());
+        if (invalid != null) return invalid;
+        if (effectiveMode(def) != IssuanceBackingMode.FULL_RESERVE
+                && posted.compareTo(creditPolicyRoomExact(def)) > 0) {
+            return TxResult.fail("over_policy", "政策信用额度不足");
         }
-        if (def.kind() != CurrencyKind.VIRTUAL || !def.issuable()) {
-            return TxResult.fail("not_issuable", "This currency can't be issued as credit");
-        }
-        BigDecimal posted = amount == null ? Money.ZERO : Money.of(amount);
-        if (posted.signum() <= 0) {
-            return TxResult.fail("bad_amount", "Invalid amount");
-        }
-        supply(currency).addLiability(posted);
+        postUnbacked(def, posted);
+        BigInteger units = Money.units(posted);
+        String shown = whole ? CompactFormat.format(units) : Money.stored(posted);
+        return TxResult.ok(units, "Issued unbacked " + label(def) + " " + shown);
+    }
+
+    private void postUnbacked(CurrencyDef def, BigDecimal posted) {
+        supply(def.id()).addLiability(posted);
         if (centralNote(def)) {
-            treasury.put(currency, Money.of(treasuryExact(currency).add(posted)));
+            treasury.put(def.id(), Money.of(treasuryExact(def.id()).add(posted)));
             recomputeOfficialNoteQuote();
         }
-        return TxResult.ok(Money.units(posted), "Issued unbacked " + label(def) + " " + Money.stored(posted));
+    }
+
+    private static TxResult validateIssue(CurrencyDef def, int sign) {
+        if (def == null) return TxResult.fail("unknown_currency", "Unknown currency");
+        if (def.kind() != CurrencyKind.VIRTUAL || !def.issuable())
+            return TxResult.fail("not_issuable", "This currency can't be issued as credit");
+        if (sign <= 0) return TxResult.fail("bad_amount", "Invalid amount");
+        return null;
     }
 
     /**
@@ -1224,22 +1227,37 @@ public final class BankBooks {
         return TxResult.ok(Money.units(posted), "Credited savings");
     }
 
+    /** Validate both legs before locking anything. Only the collateral leg can then fail. */
+    public TxResult creditByPolicy(UUID operator, String currency, BigInteger amount) {
+        CurrencyDef def = need(currency);
+        TxResult invalid = validateIssue(def, amount == null ? 0 : amount.signum());
+        if (invalid != null) return invalid;
+        IssuanceBackingMode mode = effectiveMode(def);
+        BigInteger backed = mode == IssuanceBackingMode.SOVEREIGN_CREDIT
+                ? BigInteger.ZERO : amount.min(collateralRoom(def));
+        BigInteger credit = amount.subtract(backed);
+        if (credit.compareTo(creditPolicyRoom(def)) > 0) {
+            return mode == IssuanceBackingMode.FULL_RESERVE
+                    ? TxResult.fail("over_collateral", "抵押发行额度不足")
+                    : TxResult.fail("over_policy", "政策信用额度不足");
+        }
+        if (backed.signum() > 0) {
+            TxResult result = creditBacked(operator, currency, backed);
+            if (!result.success() || credit.signum() == 0) return result;
+        }
+        postUnbacked(def, Money.of(credit));
+        return TxResult.ok(amount, "Issued " + label(def) + " " + amount + " (backed " + backed + ", credit " + credit + ")");
+    }
+
     public TxResult creditBacked(UUID player, String currency, BigInteger amount) {
         CurrencyDef def = need(currency);
-        if (def == null) {
-            return TxResult.fail("unknown_currency", "Unknown currency");
-        }
-        if (def.kind() != CurrencyKind.VIRTUAL || !def.issuable()) {
-            return TxResult.fail("not_issuable", "This currency can't be issued as credit");
-        }
-        if (amount == null || amount.signum() <= 0) {
-            return TxResult.fail("bad_amount", "Invalid amount");
-        }
-        BigInteger room = backedRoom(def);
+        TxResult invalid = validateIssue(def, amount == null ? 0 : amount.signum());
+        if (invalid != null) return invalid;
+        BigInteger room = collateralRoom(def);
         if (amount.compareTo(room) > 0) {
             return TxResult.fail("over_cap", "Above the reserve cap. Room left: " + CompactFormat.format(room));
         }
-        BigInteger lock = CreditDesk.backingUnitsNeeded(amount, def.parPerBacking(), def.haircut(), def.minReserveRatio());
+        BigInteger lock = collateralChange(def, amount);
         TxResult pledged = lockIssuanceCollateral(def, lock);
         if (!pledged.success()) {
             return pledged;
@@ -1254,16 +1272,15 @@ public final class BankBooks {
                 + ", locked " + CompactFormat.format(lock) + " " + label(need(def.backing())));
     }
 
-    /** Target-rate quote uses the live gap formula, not the configured par as an exchange rate.
-     * Existing collateral caps remain a second, conservative issuance safeguard. */
+    /** Quote the live gap formula, then simulate the same issuance policy used at confirmation. */
     public CentralIssuePlan previewCentralIssue(BigDecimal target) {
         if (target == null || target.signum() <= 0 || target.scale() > Money.SCALE) {
             return rejectedCentralIssue(target, "目标汇率必须为正数，最多四位小数");
         }
         CurrencyDef note = primaryVirtual();
         if (note == null) return rejectedCentralIssue(target, "未配置央行券");
-        recomputeOfficialNoteQuote();
-        BigDecimal reserve = issuanceDiamondEquivalent();
+        BankBooks simulation = copyExact();
+        BigDecimal reserve = simulation.issuanceDiamondEquivalent();
         BigDecimal alpha = alphaOf(note.id()).divide(new BigDecimal("1000"), 8, RoundingMode.HALF_UP);
         BigDecimal denominator = target.add(alpha);
         if (reserve.signum() <= 0 || denominator.signum() <= 0) {
@@ -1273,12 +1290,11 @@ public final class BankBooks {
         BigDecimal desired = reserve.multiply(BigDecimal.ONE.add(alpha)).divide(denominator, 8, RoundingMode.DOWN);
         BigInteger amount = desired.subtract(centralIssuedExact()).setScale(0, RoundingMode.DOWN).toBigInteger();
         if (amount.signum() <= 0) return rejectedCentralIssue(target, "该目标不能通过增发达到；请调整目标或使用回收");
-        if (amount.compareTo(backedRoom(note)) > 0) {
-            return rejectedCentralIssue(target, "现有可用准备金不足以安全发行该数量；不会动用玩家保管款");
+        if (amount.compareTo(simulation.issuableRoom(note)) > 0) {
+            return rejectedCentralIssue(target, "所需发行量超过当前政策可发额度");
         }
-        BankBooks simulation = BankBooks.fromJson(toJson(), BankConfig.defaults());
-        TxResult test = simulation.creditBacked(new UUID(0, 0), note.id(), amount);
-        if (!test.success()) return rejectedCentralIssue(target, "准备金校验失败：" + test.code());
+        TxResult test = simulation.creditByPolicy(new UUID(0, 0), note.id(), amount);
+        if (!test.success()) return rejectedCentralIssue(target, test.message());
         BigDecimal result = simulation.unitsPer("diamond", note.id());
         if (result == null) return rejectedCentralIssue(target, "发行后无有效汇率，拒绝操作");
         return new CentralIssuePlan(true, "整张发行取整，实际汇率以预览为准", target, amount, result,
@@ -1289,7 +1305,7 @@ public final class BankBooks {
         return new CentralIssuePlan(false, reason, target, BigInteger.ZERO, null, Money.ZERO, Money.ZERO, "");
     }
 
-    private String centralPolicyFingerprint() {
+    String centralPolicyFingerprint() {
         try {
             byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
                     .digest(toJson().getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -1308,7 +1324,7 @@ public final class BankBooks {
         if (!fresh.allowed() || !fresh.amount().equals(approved.amount())) {
             return TxResult.fail("stale_preview", "可发行量已变化，请重新预览");
         }
-        return creditBacked(administrator, primaryVirtual().id(), fresh.amount());
+        return creditByPolicy(administrator, primaryVirtual().id(), fresh.amount());
     }
 
     public TxResult retire(UUID player, String currency, BigInteger amount) {
@@ -1330,14 +1346,7 @@ public final class BankBooks {
         if (unallocated.compareTo(Money.of(amount)) < 0) {
             return TxResult.fail("insufficient_issue", "央行自有央行券不足，不能回收玩家或系统账户中的货币");
         }
-        BigInteger backedOutstanding = self.reserve().subtract(self.anchor());
-        if (backedOutstanding.signum() < 0) {
-            backedOutstanding = BigInteger.ZERO;
-        }
-        BigInteger unbacked = Money.units(issuedLiabilityExact(def)).subtract(backedOutstanding);
-        if (unbacked.signum() < 0) {
-            unbacked = BigInteger.ZERO;
-        }
+        BigInteger unbacked = unbackedOutstanding(def);
         if (centralNote(def)) treasury.put(currency, Money.of(treasuryExact(currency).subtract(new BigDecimal(amount))));
         self.addLiability(amount.negate());
         if (def.kind() == CurrencyKind.VIRTUAL && amount.compareTo(unbacked) > 0 && def.backing() != null) {
@@ -1346,7 +1355,7 @@ public final class BankBooks {
                 backedBurn = self.reserve();
             }
             self.addReserve(backedBurn.negate());
-            BigInteger unlock = CreditDesk.backingUnitsNeeded(backedBurn, def.parPerBacking(), def.haircut(), def.minReserveRatio());
+            BigInteger unlock = collateralChange(def, backedBurn);
             unlockIssuanceCollateral(def, unlock);
         }
         if (centralNote(def)) {
@@ -1360,7 +1369,7 @@ public final class BankBooks {
      * live copper-per-diamond rate, plus free diamonds. Metal already locked is omitted, and notes
      * already issued against that lock are not subtracted a second time.
      */
-    public BigInteger backedRoom(CurrencyDef def) {
+    public BigInteger collateralRoom(CurrencyDef def) {
         if (def.kind() != CurrencyKind.VIRTUAL || def.backing() == null) {
             return BigInteger.ZERO;
         }
@@ -1369,14 +1378,79 @@ public final class BankBooks {
         return CreditDesk.room(max, unbackedOutstanding(def));
     }
 
+    /** Compatibility view for callers asking specifically for collateral-backed room. */
+    public BigInteger backedRoom(CurrencyDef def) {
+        return collateralRoom(def);
+    }
+
+    public BigInteger creditPolicyCeiling() { return creditPolicyCeiling; }
+    public CreditPolicyCeilingMode creditPolicyCeilingMode() { return creditPolicyCeilingMode; }
+    public IssuanceBackingMode liveIssuanceBackingMode() { return liveIssuanceBackingMode; }
+
+    /** Live override applies to the primary virtual currency only. Null restores its definition. */
+    public void setLiveIssuanceBackingMode(IssuanceBackingMode mode) {
+        liveIssuanceBackingMode = mode;
+    }
+
+    public void setCreditPolicyCeiling(BigInteger ceiling, CreditPolicyCeilingMode mode) {
+        if (ceiling == null || ceiling.signum() < 0 || mode == null)
+            throw new IllegalArgumentException("Invalid credit policy ceiling");
+        creditPolicyCeiling = ceiling;
+        creditPolicyCeilingMode = mode;
+    }
+
+    public IssuanceBackingMode effectiveMode(CurrencyDef def) {
+        return liveIssuanceBackingMode != null && centralNote(def)
+                ? liveIssuanceBackingMode : def.issuanceBackingMode();
+    }
+
+    private BigDecimal creditPolicyRoomExact(CurrencyDef def) {
+        if (def.kind() != CurrencyKind.VIRTUAL || !def.issuable() || !centralNote(def)
+                || effectiveMode(def) == IssuanceBackingMode.FULL_RESERVE) return Money.ZERO;
+        BigInteger covered;
+        if (creditPolicyCeilingMode == CreditPolicyCeilingMode.TOTAL_LIABILITY_GAP) {
+            // Gross reserve capacity includes locked metal once and excludes custody and treasury.
+            covered = CreditDesk.maxLiabilities(collateralStock(false),
+                    def.parPerBacking(), def.haircut(), def.minReserveRatio());
+            // The combined limit must fit even when the legacy whole-unit collateral
+            // calculation leaves part of a fractional liability uncovered.
+            if (effectiveMode(def) == IssuanceBackingMode.FRACTIONAL_RESERVE)
+                covered = covered.subtract(collateralRoom(def));
+        } else {
+            covered = backedOutstanding(def);
+        }
+        // Subtract exact liabilities before rounding room down, including any fractional credit.
+        BigDecimal used = issuedLiabilityExact(def).subtract(Money.of(covered)).max(Money.ZERO);
+        return Money.of(creditPolicyCeiling).subtract(used).max(Money.ZERO);
+    }
+
+    public BigInteger creditPolicyRoom(CurrencyDef def) {
+        return Money.units(creditPolicyRoomExact(def));
+    }
+
+    public BigInteger issuableRoom(CurrencyDef def) {
+        if (def.kind() != CurrencyKind.VIRTUAL || !def.issuable()) return BigInteger.ZERO;
+        return switch (effectiveMode(def)) {
+            case FULL_RESERVE -> collateralRoom(def);
+            case FRACTIONAL_RESERVE -> collateralRoom(def).add(creditPolicyRoom(def));
+            case SOVEREIGN_CREDIT -> creditPolicyRoom(def);
+        };
+    }
+
     /** Free diamonds plus free copper divided by the current copper-per-diamond rate. */
     public BigInteger diamondEquivalentFree() {
-        BigInteger diamonds = supply("diamond").freeReserve();
+        return collateralStock(true);
+    }
+
+    /** Use the same whole-metal conversion for capacity, policy gap and actual pledges. */
+    private BigInteger collateralStock(boolean freeOnly) {
+        if (!supplies.containsKey("diamond")) return BigInteger.ZERO;
+        Supply diamonds = supply("diamond");
+        BigInteger stock = freeOnly ? diamonds.freeReserve() : diamonds.reserve();
         BigInteger rate = copperPerDiamond();
-        if (rate == null || rate.signum() <= 0) {
-            return diamonds;
-        }
-        return diamonds.add(supply("copper").freeReserve().divide(rate));
+        if (rate == null || rate.signum() <= 0) return stock;
+        Supply copper = supply("copper");
+        return stock.add((freeOnly ? copper.freeReserve() : copper.reserve()).divide(rate));
     }
 
     private boolean centralNote(CurrencyDef def) {
@@ -1386,13 +1460,24 @@ public final class BankBooks {
 
     /** Notes whose issuance did not lock commodity. The opening seed in the anchor is not one of them. */
     private BigInteger unbackedOutstanding(CurrencyDef def) {
+        return Money.units(issuedLiabilityExact(def)).subtract(backedOutstanding(def)).max(BigInteger.ZERO);
+    }
+
+    private BigInteger backedOutstanding(CurrencyDef def) {
         Supply self = supply(def.id());
-        BigInteger backed = self.reserve().subtract(self.anchor());
-        if (backed.signum() < 0) {
-            backed = BigInteger.ZERO;
-        }
-        BigInteger unbacked = Money.units(issuedLiabilityExact(def)).subtract(backed);
-        return unbacked.signum() < 0 ? BigInteger.ZERO : unbacked;
+        return self.reserve().subtract(self.anchor()).max(BigInteger.ZERO);
+    }
+
+    /**
+     * Called before adding backed notes or after removing them. In fractional mode a single
+     * metal unit can support several notes. Round the two stocks, not each partial burn.
+     */
+    private BigInteger collateralChange(CurrencyDef def, BigInteger change) {
+        BigInteger lower = effectiveMode(def) == IssuanceBackingMode.FRACTIONAL_RESERVE
+                ? backedOutstanding(def) : BigInteger.ZERO;
+        BigInteger upper = lower.add(change);
+        return CreditDesk.backingUnitsNeeded(upper, def.parPerBacking(), def.haircut(), def.minReserveRatio())
+                .subtract(CreditDesk.backingUnitsNeeded(lower, def.parPerBacking(), def.haircut(), def.minReserveRatio()));
     }
 
     /**
@@ -6435,6 +6520,10 @@ public final class BankBooks {
         root.addProperty("currencyNameVersion", 1);
         root.addProperty("centralIssuanceTreasuryVersion", 1);
         root.addProperty("version", SNAPSHOT_VERSION);
+        root.addProperty("issuancePolicyVersion", 1);
+        root.addProperty("creditPolicyCeiling", creditPolicyCeiling.toString());
+        root.addProperty("creditPolicyCeilingMode", creditPolicyCeilingMode.name());
+        if (liveIssuanceBackingMode != null) root.addProperty("liveIssuanceBackingMode", liveIssuanceBackingMode.name());
         root.addProperty("checkpoint", checkpoint);
         JsonObject marketReceiptsJson = new JsonObject();
         marketReceipts.forEach(marketReceiptsJson::addProperty);
@@ -6748,6 +6837,12 @@ public final class BankBooks {
             defs.put("note", legacyNote.withName("央行券"));
         }
         BankBooks books = new BankBooks(defs);
+        String ceiling = nullableString(root, "creditPolicyCeiling");
+        String ceilingMode = nullableString(root, "creditPolicyCeilingMode");
+        books.setCreditPolicyCeiling(ceiling == null ? BigInteger.ZERO : new BigInteger(ceiling),
+                ceilingMode == null ? CreditPolicyCeilingMode.UNBACKED_OUTSTANDING : CreditPolicyCeilingMode.valueOf(ceilingMode));
+        String liveMode = nullableString(root, "liveIssuanceBackingMode");
+        if (liveMode != null) books.setLiveIssuanceBackingMode(IssuanceBackingMode.parse(liveMode));
         if(root.has("moduleSavings")) {
             var saved=root.getAsJsonObject("moduleSavings");
             if(saved.size()>16384) throw new IllegalStateException("Too many module savings accounts");
@@ -7142,6 +7237,7 @@ public final class BankBooks {
         o.addProperty("nameEn", def.nameEn());
         o.addProperty("color", def.color());
         o.addProperty("issuable", def.issuable());
+        if (def.kind() == CurrencyKind.VIRTUAL) o.addProperty("issuanceBackingMode", def.issuanceBackingMode().name());
         o.add("backing", def.backing() == null ? JsonNull.INSTANCE : new com.google.gson.JsonPrimitive(def.backing()));
         o.add("parPerBacking", def.parPerBacking() == null ? JsonNull.INSTANCE : new com.google.gson.JsonPrimitive(def.parPerBacking().toPlainString()));
         o.add("haircut", def.haircut() == null ? JsonNull.INSTANCE : new com.google.gson.JsonPrimitive(def.haircut().toPlainString()));
@@ -7167,7 +7263,8 @@ public final class BankBooks {
                 nullableString(o, "backing"),
                 nullableDecimal(o, "parPerBacking"),
                 nullableDecimal(o, "haircut"),
-                nullableDecimal(o, "minReserveRatio"));
+                nullableDecimal(o, "minReserveRatio"),
+                IssuanceBackingMode.parse(nullableString(o, "issuanceBackingMode")));
     }
 
     private static UUID nullableUuid(JsonObject o, String name) {

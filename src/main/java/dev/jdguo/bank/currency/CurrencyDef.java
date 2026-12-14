@@ -22,11 +22,20 @@ public final class CurrencyDef {
     private final BigDecimal parPerBacking;
     private final BigDecimal haircut;
     private final BigDecimal minReserveRatio;
+    private final IssuanceBackingMode issuanceBackingMode;
 
     public CurrencyDef(String id, CurrencyKind kind, String itemId, String name, String nameEn, String color,
                        BigInteger initialReserve, BigInteger initialLiability, BigDecimal alphaPermille,
                        boolean issuable, String backing, BigDecimal parPerBacking, BigDecimal haircut,
                        BigDecimal minReserveRatio) {
+        this(id, kind, itemId, name, nameEn, color, initialReserve, initialLiability, alphaPermille,
+                issuable, backing, parPerBacking, haircut, minReserveRatio, IssuanceBackingMode.FULL_RESERVE);
+    }
+
+    public CurrencyDef(String id, CurrencyKind kind, String itemId, String name, String nameEn, String color,
+                       BigInteger initialReserve, BigInteger initialLiability, BigDecimal alphaPermille,
+                       boolean issuable, String backing, BigDecimal parPerBacking, BigDecimal haircut,
+                       BigDecimal minReserveRatio, IssuanceBackingMode issuanceBackingMode) {
         this.id = id;
         this.kind = kind;
         this.itemId = itemId;
@@ -41,6 +50,7 @@ public final class CurrencyDef {
         this.parPerBacking = parPerBacking;
         this.haircut = haircut;
         this.minReserveRatio = minReserveRatio;
+        this.issuanceBackingMode = issuanceBackingMode == null ? IssuanceBackingMode.FULL_RESERVE : issuanceBackingMode;
     }
 
     public static CurrencyDef orphan(String id) {
@@ -51,7 +61,7 @@ public final class CurrencyDef {
 
     public CurrencyDef withName(String name) {
         return new CurrencyDef(id, kind, itemId, name, nameEn, color, initialReserve, initialLiability,
-                alphaPermille, issuable, backing, parPerBacking, haircut, minReserveRatio);
+                alphaPermille, issuable, backing, parPerBacking, haircut, minReserveRatio, issuanceBackingMode);
     }
 
     public String id() { return id; }
@@ -67,5 +77,6 @@ public final class CurrencyDef {
     public String backing() { return backing; }
     public BigDecimal parPerBacking() { return parPerBacking; }
     public BigDecimal haircut() { return haircut; }
+    public IssuanceBackingMode issuanceBackingMode() { return issuanceBackingMode; }
     public BigDecimal minReserveRatio() { return minReserveRatio; }
 }

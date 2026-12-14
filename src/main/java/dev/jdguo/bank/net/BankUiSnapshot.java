@@ -7,6 +7,7 @@ import dev.jdguo.bank.currency.CurrencyKind;
 import dev.jdguo.bank.fx.FxMath;
 import dev.jdguo.bank.ledger.BankBooks;
 import dev.jdguo.bank.ledger.CompactFormat;
+import dev.jdguo.bank.ledger.CentralDashboard;
 import dev.jdguo.bank.ledger.Money;
 import dev.jdguo.bank.ledger.Supply;
 import dev.jdguo.bank.market.PersonalNote;
@@ -107,7 +108,9 @@ public final class BankUiSnapshot {
         if (!admin) o.add("dashboardActivity", dashboardActivity(books, player));
         if (admin) {
             if (copperRate != null) o.addProperty("copperPerDiamondExact", copperRate.stripTrailingZeros().toPlainString());
-            BigDecimal noteQuote = centralNote == null ? null : books.unitsPer("diamond", centralNote.id());
+            CentralDashboard dashboard = CentralDashboard.of(books);
+            if (dashboard != null) o.add("centralDashboard", dashboard.json());
+            BigDecimal noteQuote = dashboard == null ? null : dashboard.officialRate();
             if (noteQuote != null) o.addProperty("diamondsPerNoteExact", noteQuote.stripTrailingZeros().toPlainString());
             o.addProperty("systemFundingRecallSupported", true);
             o.add("shopSystemFunds", books.systemFundingOverview("shop"));

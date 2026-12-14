@@ -6,6 +6,10 @@ import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import dev.jdguo.bank.currency.BankConfig;
 import dev.jdguo.bank.currency.ConfigJson;
+import dev.jdguo.bank.currency.IssuanceBackingMode;
+import dev.jdguo.bank.ledger.CentralChannel;
+import dev.jdguo.bank.net.CentralAdjustmentUi;
+import dev.jdguo.bank.text.Tone;
 import dev.jdguo.bank.display.DisplayService;
 import dev.jdguo.bank.gui.BankMenus;
 import dev.jdguo.bank.currency.CurrencyDef;
@@ -98,6 +102,7 @@ public final class BankCommands {
                                                 .then(argument("currency", StringArgumentType.greedyString()).executes(ctx -> reward(
                                                         ctx.getSource(), EntityArgumentType.getPlayers(ctx, "players"),
                                                         StringArgumentType.getString(ctx, "amount"), StringArgumentType.getString(ctx, "currency")))))))
+                        .then(centralCommands())
                         .then(literal("credit").requires(BankCommands::op)
                                 .then(literal("unbacked").then(playerAmount("unbacked")))
                                 .then(literal("backed").then(playerAmount("backed")))
@@ -276,6 +281,47 @@ public final class BankCommands {
         ));
     }
 
+    private static com.mojang.brigadier.builder.LiteralArgumentBuilder<ServerCommandSource> centralCommands() {
+        var channels = java.util.Arrays.stream(CentralChannel.values()).map(Enum::name).toList();
+        return literal("central").requires(BankCommands::op)
+                .then(literal("preview").then(argument("channel", StringArgumentType.word())
+                        .suggests((ctx, builder) -> CommandSource.suggestMatching(channels, builder))
+                        .then(argument("input", StringArgumentType.word())
+                                .executes(ctx -> centralPreview(ctx, "diamond"))
+                                .then(literal("copper").executes(ctx -> centralPreview(ctx, "copper")))
+                                .then(literal("diamond").executes(ctx -> centralPreview(ctx, "diamond"))))))
+                .then(literal("confirm").then(argument("token", StringArgumentType.word())
+                        .executes(ctx -> CentralAdjustmentUi.confirm(ctx.getSource().getPlayerOrThrow(),
+                                StringArgumentType.getString(ctx, "token")))))
+                .then(literal("cancel")
+                        .executes(ctx -> centralCancel(ctx.getSource().getPlayerOrThrow(), null))
+                        .then(argument("token", StringArgumentType.word()).executes(ctx -> centralCancel(
+                                ctx.getSource().getPlayerOrThrow(), StringArgumentType.getString(ctx, "token")))));
+    }
+
+    private static int centralPreview(com.mojang.brigadier.context.CommandContext<ServerCommandSource> ctx,
+                                      String metal) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        var player = ctx.getSource().getPlayerOrThrow();
+        var pending = CentralAdjustmentUi.preview(player, StringArgumentType.getString(ctx, "channel"),
+                StringArgumentType.getString(ctx, "input"), metal);
+        if (pending == null) return fail(ctx.getSource(), BankPhrases.failure(BankPhrases.Kind.GENERIC, "denied", null, null));
+        for (Spoken line : BankPhrases.centralPreview(pending.preview()))
+            player.sendMessage(BankTalk.text(player, line), false);
+        if (!pending.preview().allowed()) return 0;
+        String token = pending.token();
+        Text confirm = BankTalk.run(player, new Spoken("[确认 " + token + "]", "[Confirm " + token + "]", Tone.GREEN),
+                "/bank central confirm " + token);
+        Text cancel = BankTalk.run(player, new Spoken("[取消]", "[Cancel]", Tone.RED), "/bank central cancel " + token);
+        player.sendMessage(Text.literal("60s  ").append(confirm).append("  ").append(cancel), false);
+        return 1;
+    }
+
+    private static int centralCancel(ServerPlayerEntity player, String token) {
+        int cancelled = CentralAdjustmentUi.cancel(player, token);
+        player.sendMessage(Text.literal(cancelled == 1 ? "已取消央行预览" : "没有匹配的预览"), false);
+        return cancelled;
+    }
+
     private static com.mojang.brigadier.builder.ArgumentBuilder<ServerCommandSource, ?> playerAmount(String mode) {
         return argument("player", GameProfileArgumentType.gameProfile())
                 .then(argument("currency", StringArgumentType.word())
@@ -451,9 +497,12 @@ public final class BankCommands {
             return fail(source, BankPhrases.playerOffline());
         }
         TxResult result = switch (mode) {
-            case "unbacked" -> books().creditUnbacked(profile.getId(), currency, amount);
-            case "backed" -> books().creditBacked(profile.getId(), currency, amount);
-            case "retire" -> books().retire(profile.getId(), currency, amount);
+            case "unbacked" -> BankRuntime.transact(book -> book.creditUnbacked(profile.getId(), currency, amount));
+            case "backed" -> BankRuntime.transact(book ->
+                    book.effectiveMode(book.currency(currency)) == IssuanceBackingMode.FULL_RESERVE
+                            ? book.creditBacked(profile.getId(), currency, amount)
+                            : book.creditByPolicy(profile.getId(), currency, amount));
+            case "retire" -> BankRuntime.transact(book -> book.retire(profile.getId(), currency, amount));
             case "check" -> books().issueCheck(profile.getId(), currency, amount, profile.getName(), null, false);
             default -> TxResult.fail("bad_amount", "Unknown action");
         };
@@ -465,8 +514,8 @@ public final class BankCommands {
         }
         if ("check".equals(mode)) {
             online.getInventory().offerOrDrop(CheckItems.create(books(), books().check(result.instrumentId())));
+            BankRuntime.save();
         }
-        BankRuntime.save();
         Spoken done = "check".equals(mode)
                 ? BankPhrases.issue(books(), currency, result.amount(), profile.getName())
                 : BankPhrases.credit(books(), mode, currency, result.amount(), profile.getName());
