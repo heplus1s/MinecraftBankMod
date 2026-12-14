@@ -26,6 +26,20 @@ public final class SovereignRegistry {
     private MacroPolicy policy = MacroPolicy.DEFAULT;
 
     public SovereignCurrency find(String id) { return currencies.get(id); }
+    public boolean isEmpty() { return currencies.isEmpty(); }
+
+    /** Restore the non-intervenable component of M without issuing the same balances again. */
+    public void restoreAccount(Map<String, BigDecimal> balances) {
+        if (currencies.isEmpty()) return;
+        balances.forEach((id, amount) -> {
+            var c = find(id);
+            if (c == null) return;
+            c.accountStock = c.accountStock.add(amount);
+            if (amount.signum() < 0 || c.accountStock.compareTo(c.moneyStockM) > 0)
+                throw new IllegalArgumentException("Invalid sovereign account stock " + id);
+        });
+    }
+
     public CurrencyUnion union(String id) { return unions.get(id); }
     public boolean due(long day) { return !currencies.isEmpty() && day > lastDay; }
     public List<SovereignQuote> quotes() {

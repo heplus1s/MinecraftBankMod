@@ -157,7 +157,7 @@ public final class SovereignMacroEngine {
         BigDecimal spent = Money.ZERO;
         BigDecimal price = BigDecimal.valueOf(rate, 6);
         for (var c : group) {
-            BigDecimal paid = c.moneyStockM.multiply(price).setScale(Money.SCALE, RoundingMode.DOWN)
+            BigDecimal paid = c.moneyStockM.subtract(c.accountStock).multiply(price).setScale(Money.SCALE, RoundingMode.DOWN)
                     .min(limit.subtract(spent));
             if (paid.signum() <= 0) continue;
             BigDecimal retired = paid.divide(price, Money.SCALE, RoundingMode.CEILING);

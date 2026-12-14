@@ -7,6 +7,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.jdguo.bank.api.SovereignFxSettlement.FxQuote;
+import dev.jdguo.bank.api.SovereignFxSettlement.SplitReceipt;
 import dev.jdguo.bank.credit.CreditDesk;
 import dev.jdguo.bank.currency.BankConfig;
 import dev.jdguo.bank.currency.CurrencyDef;
@@ -33,6 +35,7 @@ import dev.jdguo.bank.outlet.OutletPoint;
 import dev.jdguo.bank.sovereign.CurrencyUnion;
 import dev.jdguo.bank.sovereign.ExchangeRateRegime;
 import dev.jdguo.bank.sovereign.FreeFloatStance;
+import dev.jdguo.bank.sovereign.FxSettlementEngine;
 import dev.jdguo.bank.sovereign.SovereignCurrency;
 import dev.jdguo.bank.sovereign.SovereignQuote;
 import dev.jdguo.bank.sovereign.SovereignRegistry;
@@ -61,6 +64,7 @@ public final class BankBooks {
 
     private final Map<String, CurrencyDef> currencies;
     private final SovereignRegistry sovereigns = new SovereignRegistry();
+    private final FxSettlementEngine fx = new FxSettlementEngine(sovereigns);
     /** Central-owned savings. Never migrated from customer custody; old saves start at zero. */
     private final Map<String, BigDecimal> treasury = new LinkedHashMap<>();
     private final JsonArray systemFundingLog = new JsonArray();
@@ -3339,6 +3343,24 @@ public final class BankBooks {
     public CurrencyUnion currencyUnion(String id) { return sovereigns.union(id); }
     public List<SovereignQuote> sovereignQuotes() { return sovereigns.quotes(); }
 
+    public BigDecimal fxClearingReserve() { return fx.clearingReserve(); }
+
+    public FxQuote quoteCrossCurrency(String pay, String local, BigDecimal amount) {
+        return fx.quote(this, pay, local, amount, System.currentTimeMillis());
+    }
+
+    /** Called on the single transaction candidate. The buyer tenders only the specified currency. */
+    public SplitReceipt settleAtomicSplit(UUID buyer, UUID seller, UUID taxAccount, String local, String pay,
+                                          BigDecimal amount, BigDecimal taxRate, FxQuote previous) {
+        var receipt = fx.settle(this, buyer, seller, taxAccount, local, pay, amount, taxRate, previous,
+                System.currentTimeMillis());
+        if (!receipt.success()) return receipt;
+        debitBalance(buyer, pay, receipt.buyerPaid());
+        creditBalance(seller, local, receipt.sellerReceived());
+        if (receipt.taxReceived().signum() > 0) creditBalance(taxAccount, local, receipt.taxReceived());
+        return receipt;
+    }
+
     public TxResult configureSovereign(String id, ExchangeRateRegime regime, long pegEMicro, long bandHalfMicro,
                                         FreeFloatStance stance, BigDecimal dailyBudget) {
         return sovereigns.configure(id, regime, pegEMicro, bandHalfMicro, stance, dailyBudget);
@@ -6590,6 +6612,7 @@ public final class BankBooks {
         root.addProperty("centralIssuanceTreasuryVersion", 1);
         root.addProperty("version", SNAPSHOT_VERSION);
         sovereigns.write(root);
+        fx.write(root);
         root.addProperty("issuancePolicyVersion", 1);
         root.addProperty("creditPolicyCeiling", creditPolicyCeiling.toString());
         root.addProperty("creditPolicyCeilingMode", creditPolicyCeilingMode.name());
@@ -7084,6 +7107,7 @@ public final class BankBooks {
             books.supplies.putIfAbsent(def.id(), openingSupply(def));
         }
         books.sovereigns.read(root, books.currencies.keySet());
+        books.fx.read(root);
         if (root.has("accounts")) {
             for (Map.Entry<String, JsonElement> entry : root.getAsJsonObject("accounts").entrySet()) {
                 UUID id = UUID.fromString(entry.getKey());
@@ -7091,6 +7115,7 @@ public final class BankBooks {
                 entry.getValue().getAsJsonObject().entrySet()
                         .forEach(e -> bals.put(e.getKey(), Money.parse(e.getValue().getAsString())));
                 books.accounts.put(id, bals);
+                books.sovereigns.restoreAccount(bals);
             }
         }
         if (root.has("personalReserves")) {
@@ -7387,7 +7412,7 @@ public final class BankBooks {
 
     private BigDecimal bookSavingsExact(String currency) {
         return Money.of(claimsExact(currency).add(contractEscrowLocked(currency))
-                .add("note".equals(currency) ? sovereigns.noteClaims() : Money.ZERO)
+                .add("note".equals(currency) ? sovereigns.noteClaims().add(fx.clearingNotes()) : Money.ZERO)
                 .add(externalCashExact(currency))
                 .add(settledAssets.values().stream().map(row -> row.getOrDefault(currency, Money.ZERO)).reduce(Money.ZERO, BigDecimal::add))
                 .add(shopExact(currency))

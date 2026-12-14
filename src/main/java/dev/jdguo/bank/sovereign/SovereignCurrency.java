@@ -11,7 +11,7 @@ import java.util.UUID;
 
 import static dev.jdguo.bank.sovereign.MacroMath.MICRO;
 
-/** Owned by the macro engine. Only the engine posts to the two sides of an intervention. */
+/** Owned by the registry. FX settlement and macro interventions share the same outstanding stock. */
 public final class SovereignCurrency {
     final String currencyId;
     final UUID issuerId;
@@ -30,9 +30,10 @@ public final class SovereignCurrency {
     boolean weakRejected;
     boolean depegPending;
 
-    // The public market holds the outstanding local liabilities (M) and the note
-    // counter-leg of interventions. Neither position includes treasury or player custody.
+    // M includes local account balances and market inventory. Only the latter is
+    // available for interventions. Rebuild the custody subtotal from accounts on load.
     BigDecimal moneyStockM = Money.ZERO;
+    BigDecimal accountStock = Money.ZERO;
     BigDecimal marketNotes = Money.ZERO;
     BigDecimal tradeVolumeY = Money.ZERO;
     BigDecimal fxFlowNet = Money.ZERO;
@@ -62,6 +63,9 @@ public final class SovereignCurrency {
     public BigDecimal defendBudgetRemaining() { return defendBudgetRemaining; }
     public BigDecimal marketNotes() { return marketNotes; }
     public BigDecimal moneyStockM() { return moneyStockM; }
+    public BigDecimal tradeVolumeY() { return tradeVolumeY; }
+    public BigDecimal fxFlowNet() { return fxFlowNet; }
+
     public boolean depegPending() { return depegPending; }
     public long lastMacroDay() { return lastMacroDay; }
     public long eMicro() { return eMicro; }
@@ -69,6 +73,11 @@ public final class SovereignCurrency {
     public CreditTrafficLight light() { return light; }
     public boolean isWeakRejected() { return weakRejected || light == CreditTrafficLight.RED; }
     public SovereignQuote quote() { return new SovereignQuote(currencyId, eMicro, pMicro, light, isWeakRejected()); }
+
+    void adjustAccounts(BigDecimal delta) {
+        accountStock = accountStock.add(delta);
+        moneyStockM = moneyStockM.add(delta);
+    }
 
     public long rMicro() {
         BigDecimal outstanding = moneyStockM.multiply(BigDecimal.valueOf(eMicro, 6)).max(Money.UNIT);
