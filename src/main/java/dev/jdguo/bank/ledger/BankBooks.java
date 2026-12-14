@@ -1403,6 +1403,24 @@ public final class BankBooks {
         liveIssuanceBackingMode = mode;
     }
 
+    /** Preserve the central note's configured mode beneath its live override. */
+    public TxResult setIssuanceBacking(String id, IssuanceBackingMode mode, BigDecimal ratio, BigInteger ceiling) {
+        CurrencyDef def = currency(id);
+        if (def == null) return TxResult.fail("unknown_currency", "Unknown currency " + id);
+        if (def.kind() != CurrencyKind.VIRTUAL || !def.issuable())
+            return TxResult.fail("not_issuable", "Expected an issuable virtual currency");
+        if (mode == null || (ratio != null && ratio.signum() <= 0) || (ceiling != null && ceiling.signum() < 0))
+            return TxResult.fail("invalid_policy", "Expected positive reserve ratio and nonnegative ceiling");
+        boolean primary = centralNote(def);
+        if (primary) setLiveIssuanceBackingMode(mode);
+        if (!primary || ratio != null) {
+            currencies.put(id, def.withIssuancePolicy(primary ? def.issuanceBackingMode() : mode,
+                    ratio == null ? def.minReserveRatio() : ratio));
+        }
+        if (ceiling != null) setCreditPolicyCeiling(ceiling, creditPolicyCeilingMode());
+        return TxResult.ok(BigInteger.ZERO, "Issuance policy updated");
+    }
+
     public void setCreditPolicyCeiling(BigInteger ceiling, CreditPolicyCeilingMode mode) {
         if (ceiling == null || ceiling.signum() < 0 || mode == null)
             throw new IllegalArgumentException("Invalid credit policy ceiling");

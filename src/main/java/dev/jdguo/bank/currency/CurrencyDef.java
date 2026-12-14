@@ -64,6 +64,11 @@ public final class CurrencyDef {
                 alphaPermille, issuable, backing, parPerBacking, haircut, minReserveRatio, issuanceBackingMode);
     }
 
+    public CurrencyDef withIssuancePolicy(IssuanceBackingMode mode, BigDecimal ratio) {
+        return new CurrencyDef(id, kind, itemId, name, nameEn, color, initialReserve, initialLiability,
+                alphaPermille, issuable, backing, parPerBacking, haircut, ratio, mode);
+    }
+
     public String id() { return id; }
     public CurrencyKind kind() { return kind; }
     public String itemId() { return itemId; }

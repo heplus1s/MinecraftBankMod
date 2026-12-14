@@ -6,8 +6,11 @@ import dev.jdguo.bank.ledger.CentralAdjustment;
 import dev.jdguo.bank.ledger.CentralChannel;
 import dev.jdguo.bank.ledger.TxResult;
 import dev.jdguo.bank.persistence.BankRuntime;
+import dev.jdguo.bank.persistence.BankWorldState;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.function.Function;
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.text.Text;
@@ -15,6 +18,16 @@ import net.minecraft.text.Text;
 /** One pending server-owned adjustment per operator, shared by chat and both menus. */
 public final class CentralAdjustmentUi {
     private CentralAdjustmentUi() {}
+
+    // RCON creates a fresh source for each command. Share one slot per loaded world,
+    // never a player's menu session or a slot from an earlier world.
+    private static final Map<BankWorldState, BankUiNetwork.Session> CONSOLES = new WeakHashMap<>();
+
+    private static BankUiNetwork.Session session(ServerPlayerEntity player, boolean create) {
+        if (player != null) return BankUiNetwork.centralSession(player, create);
+        if (BankRuntime.state == null) return null;
+        return CONSOLES.computeIfAbsent(BankRuntime.state, state -> new BankUiNetwork.Session("console", true));
+    }
 
     public record Pending(CentralAdjustment preview, String token, long expires) {
         public boolean expired(long now) { return now >= expires; }
@@ -39,15 +52,15 @@ public final class CentralAdjustmentUi {
     }
 
     public static Pending current(ServerPlayerEntity player) {
-        var session = BankUiNetwork.centralSession(player, false);
+        var session = session(player, false);
         return session == null ? null : session.adjustment;
     }
 
     public static Pending preview(ServerPlayerEntity player, String channel, String input, String metal) {
-        var session = BankUiNetwork.centralSession(player, true);
+        var session = session(player, true);
         if (session == null) return null;
         Pending pending = stage(session, quote(BankRuntime.books(), channel, input, metal), System.currentTimeMillis());
-        if (!session.centralOnly) BankUiNetwork.sync(player);
+        if (player != null && !session.centralOnly) BankUiNetwork.sync(player);
         return pending;
     }
 
@@ -61,16 +74,19 @@ public final class CentralAdjustmentUi {
         return CentralAdjustment.preview(books, parsed, metal, input);
     }
 
-    public static int confirm(ServerPlayerEntity player, String token) {
-        var session = BankUiNetwork.centralSession(player, false);
-        TxResult result = consume(session, token, System.currentTimeMillis(),
+    public static TxResult confirmResult(ServerPlayerEntity player, String token) {
+        return consume(session(player, false), token, System.currentTimeMillis(),
                 approved -> BankRuntime.transact(approved::confirm));
-        player.sendMessage(Text.literal(result.success() ? "已按预览完成调整" : result.message()), false);
+    }
+
+    public static int confirm(ServerPlayerEntity player, String token) {
+        TxResult result = confirmResult(player, token);
+        if (player != null) player.sendMessage(Text.literal(result.success() ? "已按预览完成调整" : result.message()), false);
         return result.success() ? 1 : 0;
     }
 
     public static int cancel(ServerPlayerEntity player, String token) {
-        return cancel(BankUiNetwork.centralSession(player, false), token);
+        return cancel(session(player, false), token);
     }
 
     static int cancel(BankUiNetwork.Session session, String token) {

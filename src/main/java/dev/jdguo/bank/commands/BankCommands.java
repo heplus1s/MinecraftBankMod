@@ -4,6 +4,7 @@ import dev.jdguo.bank.api.MarketSettlement;
 import com.mojang.authlib.GameProfile;
 import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import dev.jdguo.bank.currency.BankConfig;
 import dev.jdguo.bank.currency.ConfigJson;
 import dev.jdguo.bank.currency.IssuanceBackingMode;
@@ -63,8 +64,12 @@ public final class BankCommands {
     private BankCommands() {}
 
     public static void register(DisplayService displays) {
-        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> dispatcher.register(
-                literal("bank")
+        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
+                dispatcher.register(commandTree(displays)));
+    }
+
+    static LiteralArgumentBuilder<ServerCommandSource> commandTree(DisplayService displays) {
+        return literal("bank")
                         .executes(ctx -> openNear(ctx.getSource()))
                         .then(literal("outlets").executes(ctx -> listOutlets(ctx.getSource())))
                         .then(literal("display")
@@ -79,7 +84,12 @@ public final class BankCommands {
                                         .then(toggle("join", (src, on) -> global(src, "join", on)))))
                         .then(literal("admin").requires(BankCommands::op)
                                 .executes(ctx -> openAdmin(ctx.getSource()))
+                                .then(FinancialCommands.backing())
+                                .then(FinancialCommands.sovereignAdmin())
+                                .then(FinancialCommands.fxAdmin())
                                 .then(literal("accounts").executes(ctx -> accounts(ctx.getSource()))))
+                        .then(FinancialCommands.sovereign())
+                        .then(FinancialCommands.fx())
                         .then(literal("outlet").requires(BankCommands::op)
                                 .then(literal("set").then(argument("name", StringArgumentType.greedyString()).executes(ctx -> setOutlet(ctx.getSource(), displays, OutletNames.commandName(StringArgumentType.getString(ctx, "name")), false))))
                                 .then(literal("move").then(argument("name", StringArgumentType.greedyString()).executes(ctx -> setOutlet(ctx.getSource(), displays, OutletNames.commandName(StringArgumentType.getString(ctx, "name")), true))))
@@ -277,11 +287,10 @@ public final class BankCommands {
                             int count = ScoreImporter.importAll(ctx.getSource().getServer(), books());
                             BankRuntime.save();
                             return ok(ctx.getSource(), BankPhrases.imported(count));
-                        }))
-        ));
+                        }));
     }
 
-    private static com.mojang.brigadier.builder.LiteralArgumentBuilder<ServerCommandSource> centralCommands() {
+    private static LiteralArgumentBuilder<ServerCommandSource> centralCommands() {
         var channels = java.util.Arrays.stream(CentralChannel.values()).map(Enum::name).toList();
         return literal("central").requires(BankCommands::op)
                 .then(literal("preview").then(argument("channel", StringArgumentType.word())
@@ -291,24 +300,31 @@ public final class BankCommands {
                                 .then(literal("copper").executes(ctx -> centralPreview(ctx, "copper")))
                                 .then(literal("diamond").executes(ctx -> centralPreview(ctx, "diamond"))))))
                 .then(literal("confirm").then(argument("token", StringArgumentType.word())
-                        .executes(ctx -> CentralAdjustmentUi.confirm(ctx.getSource().getPlayerOrThrow(),
-                                StringArgumentType.getString(ctx, "token")))))
+                        .executes(ctx -> centralConfirm(ctx.getSource(), StringArgumentType.getString(ctx, "token")))))
                 .then(literal("cancel")
-                        .executes(ctx -> centralCancel(ctx.getSource().getPlayerOrThrow(), null))
+                        .executes(ctx -> centralCancel(ctx.getSource(), null))
                         .then(argument("token", StringArgumentType.word()).executes(ctx -> centralCancel(
-                                ctx.getSource().getPlayerOrThrow(), StringArgumentType.getString(ctx, "token")))));
+                                ctx.getSource(), StringArgumentType.getString(ctx, "token")))));
     }
 
     private static int centralPreview(com.mojang.brigadier.context.CommandContext<ServerCommandSource> ctx,
-                                      String metal) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
-        var player = ctx.getSource().getPlayerOrThrow();
+                                      String metal) {
+        var source = ctx.getSource();
+        var player = source.getPlayer();
         var pending = CentralAdjustmentUi.preview(player, StringArgumentType.getString(ctx, "channel"),
                 StringArgumentType.getString(ctx, "input"), metal);
-        if (pending == null) return fail(ctx.getSource(), BankPhrases.failure(BankPhrases.Kind.GENERIC, "denied", null, null));
-        for (Spoken line : BankPhrases.centralPreview(pending.preview()))
-            player.sendMessage(BankTalk.text(player, line), false);
-        if (!pending.preview().allowed()) return 0;
+        if (pending == null) {
+            source.sendFeedback(() -> Text.literal("code=denied 需要央行管理权限"), false);
+            return 0;
+        }
+        // RCON concatenates feedback without a separator. Keep the token on its own line.
+        for (Spoken line : BankPhrases.centralPreview(pending.preview())) {
+            source.sendFeedback(() -> player == null ? Text.literal(line.zh() + "\n") : BankTalk.text(player, line), false);
+        }
         String token = pending.token();
+        source.sendFeedback(() -> Text.literal("confirm_token=" + token), false);
+        if (!pending.preview().allowed()) return 0;
+        if (player == null) return 1;
         Text confirm = BankTalk.run(player, new Spoken("[确认 " + token + "]", "[Confirm " + token + "]", Tone.GREEN),
                 "/bank central confirm " + token);
         Text cancel = BankTalk.run(player, new Spoken("[取消]", "[Cancel]", Tone.RED), "/bank central cancel " + token);
@@ -316,9 +332,18 @@ public final class BankCommands {
         return 1;
     }
 
-    private static int centralCancel(ServerPlayerEntity player, String token) {
-        int cancelled = CentralAdjustmentUi.cancel(player, token);
-        player.sendMessage(Text.literal(cancelled == 1 ? "已取消央行预览" : "没有匹配的预览"), false);
+    private static int centralConfirm(ServerCommandSource source, String token) {
+        var result = CentralAdjustmentUi.confirmResult(source.getPlayer(), token);
+        String message = result.success() ? "已按预览完成调整" : result.message();
+        source.sendFeedback(() -> Text.literal("code=" + result.code() + " " + message
+                + "\nconfirm_token=" + token), false);
+        return result.success() ? 1 : 0;
+    }
+
+    private static int centralCancel(ServerCommandSource source, String token) {
+        int cancelled = CentralAdjustmentUi.cancel(source.getPlayer(), token);
+        source.sendFeedback(() -> Text.literal(cancelled == 1
+                ? "code=ok 已取消央行预览" : "code=invalid_token 没有匹配的预览"), false);
         return cancelled;
     }
 

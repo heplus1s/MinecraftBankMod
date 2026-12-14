@@ -1,6 +1,7 @@
 package dev.jdguo.bank.api;
 
 import com.google.gson.JsonParser;
+import dev.jdguo.bank.commands.FinancialCommandScenarios;
 import dev.jdguo.bank.currency.BankConfig;
 import dev.jdguo.bank.ledger.BankBooks;
 import dev.jdguo.bank.ledger.ModulePayment.Outcome;
@@ -60,12 +61,35 @@ public class OfflineSettlementTest {
                     public boolean isOnThread() { return true; }
                     public ServerWorld getOverworld() { return new ServerWorld(); }
                     public PlayerManager getPlayerManager() { return players; }
+                    public net.minecraft.util.UserCache getUserCache() { return new net.minecraft.util.UserCache(); }
+                }""",
+            "net.minecraft.util.UserCache", """
+                import com.mojang.authlib.GameProfile;
+                import java.util.*;
+                public class UserCache {
+                    public Optional<GameProfile> findByName(String name) {
+                        return "Seller".equals(name) ? Optional.of(new GameProfile(new UUID(0, 2), name)) : Optional.empty();
+                    }
+                }""",
+            "net.minecraft.server.command.ServerCommandSource", """
+                import java.util.function.*;
+                import net.minecraft.server.MinecraftServer;
+                import net.minecraft.server.network.ServerPlayerEntity;
+                import net.minecraft.text.Text;
+                public record ServerCommandSource(MinecraftServer getServer, ServerPlayerEntity getPlayer,
+                                                  int level, Consumer<Text> feedback) {
+                    public boolean hasPermissionLevel(int required) { return level >= required; }
+                    public void sendFeedback(Supplier<Text> line, boolean broadcast) {
+                        if (broadcast) throw new AssertionError("Private command feedback was broadcast");
+                        feedback.accept(line.get());
+                    }
                 }""",
             "net.minecraft.server.PlayerManager", """
                 import net.minecraft.server.network.ServerPlayerEntity;
                 public class PlayerManager {
                     public ServerPlayerEntity current;
                     public ServerPlayerEntity getPlayer(java.util.UUID id) { return current; }
+                    public ServerPlayerEntity getPlayer(String name) { return "Buyer".equals(name) ? current : null; }
                 }""",
             "net.minecraft.server.network.ServerPlayNetworkHandler", "public class ServerPlayNetworkHandler {}",
             "net.minecraft.server.network.ServerPlayerEntity", """
@@ -80,6 +104,9 @@ public class OfflineSettlementTest {
                     public MinecraftServer getServer() { return server; }
                     public java.util.UUID getUuid() { return new java.util.UUID(0, 1); }
                     public boolean isAlive() { return true; }
+                    public boolean hasPermissionLevel(int level) { return level <= 2; }
+                    public net.minecraft.text.Text buttons;
+                    public void sendMessage(net.minecraft.text.Text text, boolean overlay) { buttons = text; }
                 }""",
             "carpet.patches.EntityPlayerMPFake", """
                 public class EntityPlayerMPFake extends net.minecraft.server.network.ServerPlayerEntity {
@@ -87,7 +114,12 @@ public class OfflineSettlementTest {
                 }""");
 
     @BeforeAll static void compileGameFixtures() throws Exception {
-        var args = new ArrayList<>(List.of("-proc:none", "-d", classes.toString()));
+        var classpath = new java.util.StringJoiner(java.io.File.pathSeparator);
+        for (var type : List.of(net.minecraft.text.Text.class, com.mojang.brigadier.Message.class,
+                com.mojang.authlib.GameProfile.class)) {
+            classpath.add(Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()).toString());
+        }
+        var args = new ArrayList<>(List.of("-proc:none", "-classpath", classpath.toString(), "-d", classes.toString()));
         for (var stub : STUBS.entrySet()) {
             var name = stub.getKey();
             int dot = name.lastIndexOf('.');
@@ -99,6 +131,10 @@ public class OfflineSettlementTest {
     }
 
     private void run(String scenario) throws Throwable {
+        run(Scenarios.class, scenario);
+    }
+
+    private void run(Class<?> scenarioClass, String scenario) throws Throwable {
         var urls = new URL[]{classes.toUri().toURL(), BankRuntime.class.getProtectionDomain().getCodeSource().getLocation(),
                 getClass().getProtectionDomain().getCodeSource().getLocation()};
         try (var loader = new URLClassLoader(urls, getClass().getClassLoader()) {
@@ -110,7 +146,7 @@ public class OfflineSettlementTest {
                 return type;
             }
         }) {
-            var cases = loader.loadClass(Scenarios.class.getName());
+            var cases = loader.loadClass(scenarioClass.getName());
             var instance = cases.getConstructor(Path.class).newInstance(world);
             cases.getMethod(scenario).invoke(instance);
         } catch (InvocationTargetException failure) {
@@ -124,6 +160,15 @@ public class OfflineSettlementTest {
     @Test void rollbackRestoresPendingPayoutOnce() throws Throwable { run("rollback"); } // #29
     @Test void fxPublishesOneDurableCheckpointOrNothing() throws Throwable { run("split"); }
     @Test void buyerPreviewSurvivesBookReplacementAndRejectsHigherPrice() throws Throwable { run("preview"); }
+    @Test void consoleFeedbackConfirmsOnce() throws Throwable { run(FinancialCommandScenarios.class, "console"); }
+    @Test void playerAndConsolePreviewsAreIndependent() throws Throwable { run(FinancialCommandScenarios.class, "sessions"); }
+    @Test void consoleDetectsPolicyChangesAndWorldReplacement() throws Throwable { run(FinancialCommandScenarios.class, "stale"); }
+    @Test void backingCommandsSurviveReload() throws Throwable { run(FinancialCommandScenarios.class, "backing"); }
+    @Test void sovereignCommandsPreserveIdentityAndLabel() throws Throwable { run(FinancialCommandScenarios.class, "registry"); }
+    @Test void fxCommandsResolveAccountsAndSettleAtomically() throws Throwable { run(FinancialCommandScenarios.class, "trade"); }
+    @Test void indicativeQuoteDoesNotReplaceBuyerPreview() throws Throwable { run(FinancialCommandScenarios.class, "quotes"); }
+    @Test void financialWritesRequirePermissionTwo() throws Throwable { run(FinancialCommandScenarios.class, "permissions"); }
+    @Test void failedCommandSavePublishesNoPolicyOrLabel() throws Throwable { run(FinancialCommandScenarios.class, "failedSave"); }
 
     @Test void unloadedFacadeDoesNotIssueEmptyQuotesOrReceipts() {
         assertNull(BankRuntime.state);
@@ -136,8 +181,8 @@ public class OfflineSettlementTest {
     }
 
     public static class Scenarios {
-        private final UUID buyer = new UUID(0, 1), seller = new UUID(0, 2), tax = new UUID(0, 3);
-        private final Path backup;
+        protected final UUID buyer = new UUID(0, 1), seller = new UUID(0, 2), tax = new UUID(0, 3);
+        protected final Path backup;
 
         public Scenarios(Path path) throws Exception {
             BankRuntime.server = MinecraftServer.class.getConstructor(Path.class).newInstance(path);

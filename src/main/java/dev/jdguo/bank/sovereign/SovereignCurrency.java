@@ -14,6 +14,7 @@ import static dev.jdguo.bank.sovereign.MacroMath.MICRO;
 /** Owned by the registry. FX settlement and macro interventions share the same outstanding stock. */
 public final class SovereignCurrency {
     final String currencyId;
+    private String displayName;
     final UUID issuerId;
     final UUID treasuryAccountId;
     ExchangeRateRegime regime;
@@ -53,6 +54,8 @@ public final class SovereignCurrency {
     }
 
     public String currencyId() { return currencyId; }
+    public String displayName() { return displayName; }
+    public void setDisplayName(String name) { displayName = name; }
     public UUID issuerId() { return issuerId; }
     public UUID treasuryAccountId() { return treasuryAccountId; }
     public ExchangeRateRegime regime() { return regime; }
@@ -87,6 +90,7 @@ public final class SovereignCurrency {
 
     JsonObject json() {
         JsonObject row = new JsonObject();
+        if (displayName != null) row.addProperty("displayName", displayName);
         row.addProperty("issuerId", issuerId.toString());
         row.addProperty("treasuryAccountId", treasuryAccountId.toString());
         row.addProperty("regime", regime.name());
@@ -125,6 +129,7 @@ public final class SovereignCurrency {
         var c = new SovereignCurrency(id, UUID.fromString(row.get("issuerId").getAsString()),
                 UUID.fromString(row.get("treasuryAccountId").getAsString()),
                 ExchangeRateRegime.valueOf(row.get("regime").getAsString()), row.get("pegEMicro").getAsBigDecimal().longValueExact());
+        if (row.has("displayName") && !row.get("displayName").isJsonNull()) c.displayName = row.get("displayName").getAsString();
         if (row.has("unionId")) c.unionId = row.get("unionId").getAsString();
         c.bandHalfMicro = number(row, "bandHalfMicro", 0);
         c.noteReserve = amount(row, "noteReserve");
